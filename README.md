@@ -3,8 +3,8 @@
 An AI-powered runtime debugging agent that embeds directly into your ASP.NET Core application. Add one package reference, configure an LLM key, and chat with your live app at `/agent` to inspect DI services, configuration, health checks, logs, EF Core, cache, endpoints, memory, GC, and much more.
 
 [![NuGet](https://img.shields.io/nuget/v/DebugAgent.svg)](https://www.nuget.org/packages/DebugAgent/)
-![Tools](https://img.shields.io/badge/tools-72-blue)
-![Inspectors](https://img.shields.io/badge/inspectors-24-green)
+![Tools](https://img.shields.io/badge/tools-76-blue)
+![Inspectors](https://img.shields.io/badge/inspectors-25-green)
 ![.NET](https://img.shields.io/badge/.NET-8.0%2B-512BD4)
 ![NuGet](https://img.shields.io/badge/NuGet-DebugAgent-004880)
 
@@ -70,7 +70,7 @@ dotnet run
 # Open http://localhost:5000/agent
 ```
 
-## Inspectors & Tools (72 tools across 24 inspectors)
+## Inspectors & Tools (76 tools across 25 inspectors)
 
 ### DI Container (ServiceCollectionInspector)
 
@@ -175,8 +175,30 @@ Track HTTP requests passing through the middleware pipeline.
 | Tool | Description |
 |------|-------------|
 | `get_recent_requests` | Recent HTTP requests (method, path, status, duration) |
+| `get_active_requests` | HTTP requests in flight right now, oldest first, with age; only requests wrapped with `HttpRequestTracker.BeginRequest` are tracked |
+| `get_slow_requests` | Slowest HTTP requests (at most 20), optionally only those at or above `threshold_ms` |
 | `get_request_stats` | Request statistics: count by status code, avg duration |
 | `get_error_requests` | Requests with 4xx/5xx status codes |
+
+The tracker only sees requests your app reports. Wrap handlers with
+`HttpRequestTracker.BeginRequest` (tracks the request while it runs, then records it
+with its real duration) or call `HttpRequestTracker.Record` yourself:
+
+```csharp
+var scope = HttpRequestTracker.BeginRequest(request.Method, request.Path, clientIp);
+try
+{
+    await next(); // run the handler
+}
+finally
+{
+    scope.Complete(response.StatusCode); // idempotent: a second call records nothing
+}
+```
+
+`get_active_requests` takes `limit` (default 20) and `min_duration_ms` (only requests in
+flight for at least this long). `total` and `oldest_age_ms` always cover every in-flight
+request, even when the list is filtered.
 
 ### Security (SecurityInspector)
 
@@ -244,6 +266,23 @@ Monitor open file handles and handle limits.
 |------|-------------|
 | `get_handle_count` | Get current count of open OS handles (files, sockets, pipes) |
 | `get_handle_limit` | Get the maximum handle limit and current utilization |
+
+### Resource Limits Inspector (ResourceLimitsInspector)
+
+Answers "is this process starved?" - the first thing to check for latency in Kubernetes.
+Reads the cgroup (v2 and v1) CPU / memory / pids limits, CPU throttling, OOM kills and
+pressure stall info, and lists the host's TCP socket states. All read-only.
+
+| Tool | Description |
+|------|-------------|
+| `get_resource_limits` | CPU/memory/pids limits of this process's cgroup (container quota), CPU throttling, OOM kills, pressure stall info and the open-files rlimit, with headroom warnings |
+| `get_tcp_connection_states` | TCP sockets of the host by state (ESTABLISHED, CLOSE_WAIT, TIME_WAIT, ...) and the busiest remote endpoints; CLOSE_WAIT growth signals a connection leak |
+
+Container limits come from `/proc/self/cgroup` (cgroup v1 and v2); outside a cgroup
+`available` is `false` and `reason` explains why. `rlimits` is always `null` in this port
+(there is no managed API for the open-files limit; use `get_handle_limit` instead).
+`get_tcp_connection_states` takes `limit` (max remote endpoints, default 10) and reports
+`available: false` with a `reason` instead of "0 connections" when the OS hides its TCP table.
 
 ### Outbound HTTP (OutboundHttpInspector)
 
@@ -464,6 +503,7 @@ DebugAgent/
     ├── EndpointTestingInspector.cs   # Endpoint testing
     ├── MetricsInspector.cs          # System metrics and counters
     ├── FileHandleInspector.cs       # File handle monitoring
+    ├── ResourceLimitsInspector.cs   # cgroup limits, TCP socket states
     ├── OutboundHttpInspector.cs     # Outbound HTTP tracking
     ├── RedisInspector.cs            # Redis info and pool stats
     └── WebSocketInspector.cs        # WebSocket connections
