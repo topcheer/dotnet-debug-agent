@@ -1,0 +1,36 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <!--
+      Defaults follow the library's minimum supported runtime (.NET 8, which CI installs).
+      Both knobs can be overridden to run the very same tests on a machine whose only
+      installed runtime is newer, e.g.:
+        dotnet test tests/DebugAgent.Tests -p:TestFramework=net11.0 -p:TestHostVersion=11.0.0
+      (Microsoft.AspNetCore.TestHost ships one lib per TFM, so its version must match the runtime.)
+    -->
+    <TestFramework Condition="'$(TestFramework)' == ''">net8.0</TestFramework>
+    <TestHostVersion Condition="'$(TestHostVersion)' == ''">8.0.34</TestHostVersion>
+
+    <TargetFramework>$(TestFramework)</TargetFramework>
+    <RollForward>LatestMajor</RollForward>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.AspNetCore.TestHost" Version="$(TestHostVersion)" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.12.0" />
+    <PackageReference Include="xunit" Version="2.9.3" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5">
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+      <PrivateAssets>all</PrivateAssets>
+    </PackageReference>
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\DebugAgent\DebugAgent.csproj" />
+  </ItemGroup>
+
+</Project>

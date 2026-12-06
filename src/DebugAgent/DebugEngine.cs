@@ -38,8 +38,34 @@ public class DebugEngine
         // Auto-discover tools
         _tools.DiscoverTools(typeof(DebugEngine).Assembly);
 
+        // Mutating tools stay hidden and refused unless the operator opted in.
+        GlobalRegistry.SetAllowMutatingTools(_config.AllowMutatingTools);
+        WarnIfUnauthenticated(_config);
+
         _compressor = new ContextCompressor(_llm, _config.LLM.ContextWindowTokens, 3);
     }
+
+    private static int _warningEmitted;
+
+    /// <summary>
+    /// Emits a one-line startup warning (stderr) when the agent runs without an API key:
+    /// anyone who can reach the port can then drive the LLM and every diagnostic tool.
+    /// This does not change behaviour — only the operator can decide whether the port is
+    /// reachable. Emitted once per process, never on stdout.
+    /// </summary>
+    private static void WarnIfUnauthenticated(AgentConfig config)
+    {
+        if (!string.IsNullOrEmpty(config.ApiKey)) return;
+
+        if (Interlocked.CompareExchange(ref _warningEmitted, 1, 0) != 0) return;
+
+        Console.Error.WriteLine(
+            "[debug-agent] WARNING: DEBUG_AGENT_API_KEY is not set - the agent UI and API are unauthenticated; "
+            + "anyone who can reach this port can drive the LLM and diagnostic tools (safe on localhost only).");
+    }
+
+    // Tests re-arm the once-per-process warning.
+    internal static void ResetStartupWarningForTests() => Interlocked.Exchange(ref _warningEmitted, 0);
 
     /// <summary>
     /// Process a user message with streaming output via callback.
@@ -48,7 +74,7 @@ public class DebugEngine
     {
         try
         {
-            var session = _sessions.GetOrAdd(sessionId, id => new ChatSession(id));
+            var session = GetOrCreateSession(sessionId);
             session.AddMessage(ChatMessage.User(userMessage));
 
             await RunToolLoop(session, callback);
@@ -58,6 +84,70 @@ public class DebugEngine
             callback.OnError?.Invoke($"Internal error: {e.Message}");
         }
     }
+
+    /// <summary>
+    /// Returns the session for <paramref name="sessionId"/>, replacing it with a fresh one
+    /// when it has been idle past <see cref="AgentConfig.SessionTtlSeconds"/>.
+    /// </summary>
+    internal ChatSession GetOrCreateSession(string? sessionId)
+    {
+        var id = string.IsNullOrEmpty(sessionId) ? "default" : sessionId;
+
+        if (_sessions.TryGetValue(id, out var existing))
+        {
+            if (!IsSessionExpired(existing)) return existing;
+
+            // Idle beyond the TTL: drop the stale history and start over.
+            var renewed = NewSession(id);
+            _sessions[id] = renewed;
+            return renewed;
+        }
+
+        var session = _sessions.GetOrAdd(id, NewSession);
+        EvictOverflowSessions();
+        return session;
+    }
+
+    private ChatSession NewSession(string sessionId) => new(sessionId)
+    {
+        MaxHistory = _config.MaxHistoryMessages,
+    };
+
+    internal bool IsSessionExpired(ChatSession session)
+    {
+        var ttlSeconds = _config.SessionTtlSeconds;
+        return ttlSeconds > 0
+               && DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - session.LastActiveAt > ttlSeconds * 1000L;
+    }
+
+    /// <summary>Keeps the session table within MaxSessions by dropping the least-recently-active session. 0 disables the cap.</summary>
+    internal void EvictOverflowSessions()
+    {
+        var max = _config.MaxSessions;
+        if (max <= 0) return;
+
+        string? oldestId = null;
+        var oldestActive = long.MaxValue;
+        var count = 0;
+        foreach (var pair in _sessions)
+        {
+            count++;
+            if (pair.Value.LastActiveAt < oldestActive)
+            {
+                oldestActive = pair.Value.LastActiveAt;
+                oldestId = pair.Key;
+            }
+        }
+
+        if (count > max && oldestId != null)
+        {
+            _sessions.TryRemove(oldestId, out _);
+        }
+    }
+
+    internal int SessionCount => _sessions.Count;
+
+    internal bool HasSession(string sessionId) => _sessions.ContainsKey(sessionId);
 
     public void ClearSession(string sessionId)
     {
@@ -200,14 +290,15 @@ public class DebugEngine
         );
     }
 
-    private string SystemPrompt =>
+    // Internal so tests can check that the prompt only advertises the offered tools.
+    internal string SystemPrompt =>
         $"""
         You are an expert ASP.NET Core debugging assistant.
         You are running INSIDE the developer's application and have direct access
         to its runtime state through diagnostic tools.
 
         ## Your Capabilities
-        You can call tools to inspect the live application. You have {_tools.Names().Count} tools available
+        You can call tools to inspect the live application. You have {_tools.OfferedNames().Count} tools available
         across {CategorizeTools()} diagnostic categories. Key capabilities include:
         - Runtime & GC diagnostics (heap, threads, GC stats)
         - HTTP request analysis (active, slow, outbound)
@@ -235,7 +326,7 @@ public class DebugEngine
 
     private string CategorizeTools()
     {
-        var names = _tools.Names();
+        var names = _tools.OfferedNames();
         var categories = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         foreach (var name in names)
         {

@@ -47,18 +47,26 @@ public static class EndpointTestingInspector
 
     [DebugTool("test_endpoint", "Make an HTTP request to the app's own endpoint. Returns status, headers, body, duration_ms.")]
     public static async Task<object> TestEndpoint(
-        [ToolParam("HTTP method (GET, POST, PUT, DELETE, PATCH)")] string method,
-        [ToolParam("Request path (e.g. /api/orders)")] string path,
+        [ToolParam("HTTP method (GET, POST, PUT, DELETE, PATCH); empty = GET", Required = false)] string method,
+        [ToolParam("Request path (e.g. /api/orders); must be relative")] string path,
         [ToolParam("JSON string of request headers, e.g. {\"Authorization\":\"Bearer xxx\"}")] string headers = "",
         [ToolParam("Request body (string)")] string body = "")
     {
+        // A missing or blank method means GET (a default parameter arrives as null here).
+        method = string.IsNullOrEmpty(method) ? "GET" : method.Trim().ToUpperInvariant();
+        path ??= "";
+
+        var refusal = Refusal(method, path);
+        if (refusal != null)
+            return new { method, path, error = refusal };
+
         var baseUrl = GetBaseUrl();
         var url = baseUrl.TrimEnd('/') + "/" + path.TrimStart('/');
 
         var sw = Stopwatch.StartNew();
         try
         {
-            using var req = new HttpRequestMessage(new HttpMethod(method.ToUpperInvariant()), url);
+            using var req = new HttpRequestMessage(new HttpMethod(method), url);
 
             // Parse headers
             if (!string.IsNullOrEmpty(headers))
@@ -109,7 +117,7 @@ public static class EndpointTestingInspector
 
             // Track the test
             var passed = resp.IsSuccessStatusCode;
-            EndpointTestTracker.RecordTest(method.ToUpperInvariant(), path, (int)resp.StatusCode, passed);
+            EndpointTestTracker.RecordTest(method, path, (int)resp.StatusCode, passed);
 
             return new
             {
@@ -129,11 +137,24 @@ public static class EndpointTestingInspector
             return new
             {
                 url,
-                method = method.ToUpperInvariant(),
+                method,
                 error = ex.Message,
                 duration_ms = Math.Round(sw.Elapsed.TotalMilliseconds, 2),
             };
         }
+    }
+
+    // Validation shared by test_endpoint and batch_test_endpoints: returns null when the
+    // entry may run, otherwise the refusal to report for it.
+    private static string? Refusal(string method, string path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || path[0] != '/' || path.StartsWith("//", StringComparison.Ordinal))
+            return "path must be relative and start with \"/\" (the base URL is fixed to this app's own address)";
+
+        if (!GlobalRegistry.IsSafeHttpMethod(method) && !GlobalRegistry.MutatingToolsAllowed)
+            return $"{method} {path} is {GlobalRegistry.ErrMutatingDisabled}";
+
+        return null;
     }
 
     [DebugTool("batch_test_endpoints", "Run multiple endpoint tests with expected_status assertions. Pass tests as a JSON array.")]
@@ -149,8 +170,20 @@ public static class EndpointTestingInspector
 
             foreach (var t in parsed)
             {
+                int i = testList.Count;
                 var method = t.TryGetProperty("method", out var m) ? m.GetString() ?? "GET" : "GET";
                 var path = t.TryGetProperty("path", out var p) ? p.GetString() ?? "/" : "/";
+                method = string.IsNullOrEmpty(method) ? "GET" : method.Trim().ToUpperInvariant();
+
+                // Refused entries (unsafe method while mutating tools are off, or a non-relative
+                // path) fail individually; the remaining entries still run.
+                var refusal = Refusal(method, path);
+                if (refusal != null)
+                {
+                    testList.Add(new { index = i, method, path, error = refusal, passed = false });
+                    continue;
+                }
+
                 var expectedStatus = t.TryGetProperty("expected_status", out var es) ? es.GetInt32() : 200;
                 var headers = t.TryGetProperty("headers", out var h) ? h.GetRawText() : "";
                 var body = t.TryGetProperty("body", out var b) ? b.GetRawText() : "";
@@ -169,6 +202,7 @@ public static class EndpointTestingInspector
                 var passed = actualStatus == expectedStatus;
                 testList.Add(new
                 {
+                    index = i,
                     method,
                     path,
                     expected_status = expectedStatus,

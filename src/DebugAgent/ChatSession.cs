@@ -85,7 +85,15 @@ public class ChatSession
 {
     public string SessionId { get; }
     public long CreatedAt { get; }
-    public long LastActiveAt { get; private set; }
+
+    /// <summary>Wall-clock (Unix ms) of the last activity; drives TTL expiry and LRU eviction.</summary>
+    public long LastActiveAt { get; internal set; }
+
+    /// <summary>
+    /// Caps the stored message count; 0 means unlimited. Oldest whole rounds are dropped,
+    /// and a tool result is never separated from its assistant tool_call message.
+    /// </summary>
+    public int MaxHistory { get; set; } = 100;
 
     private readonly List<ChatMessage> _messages = new();
     public int CumulativePromptTokens { get; private set; }
@@ -103,6 +111,7 @@ public class ChatSession
     public void AddMessage(ChatMessage msg)
     {
         _messages.Add(msg);
+        TrimHistory();
         LastActiveAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
     }
 
@@ -120,6 +129,33 @@ public class ChatSession
     }
 
     public int CurrentContextTokens => CumulativePromptTokens;
+
+    /// <summary>
+    /// Drops the oldest whole rounds until the message count is within <see cref="MaxHistory"/>.
+    /// Cuts only happen at a `user` message boundary so the remaining history never starts
+    /// with an assistant tool_call or an orphaned tool result (which the LLM API rejects).
+    /// If no safe cut point exists the history is left untouched.
+    /// </summary>
+    internal void TrimHistory()
+    {
+        if (MaxHistory <= 0 || _messages.Count <= MaxHistory) return;
+
+        while (_messages.Count > MaxHistory)
+        {
+            var cut = -1;
+            for (var i = 1; i < _messages.Count; i++)
+            {
+                if (_messages[i].Role == "user")
+                {
+                    cut = i;
+                    break;
+                }
+            }
+
+            if (cut < 0) return;
+            _messages.RemoveRange(0, cut);
+        }
+    }
 
     public void Clear()
     {

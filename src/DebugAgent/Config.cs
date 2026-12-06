@@ -1,28 +1,129 @@
+using System.Globalization;
+using System.Text.Json.Serialization;
+
 namespace DebugAgents;
 
+/// <summary>
+/// Agent configuration. Values can come from code (<see cref="AddDebugAgent(IServiceCollection, AgentConfig?)"/>),
+/// from IConfiguration (the "DebugAgent" section) or from environment variables, which always win.
+/// </summary>
 public class AgentConfig
 {
     public bool Enabled { get; set; } = true;
     public string BasePath { get; set; } = "/agent";
+
+    /// <summary>
+    /// When non-empty, the UI page and every /api endpoint require this key
+    /// (Authorization: Bearer, X-API-Key, or the api_key query parameter).
+    /// Empty means no auth (development only). Never serialized.
+    /// </summary>
+    [JsonIgnore]
+    public string ApiKey { get; set; } = "";
+
+    /// <summary>
+    /// Value for Access-Control-Allow-Origin. When <see cref="ApiKey"/> is set and this is "*",
+    /// no CORS headers are emitted (same-origin only).
+    /// </summary>
+    public string CorsOrigin { get; set; } = "*";
+
+    /// <summary>Session table cap; least-recently-active session is evicted. 0 = unlimited.</summary>
+    public int MaxSessions { get; set; } = 200;
+
+    /// <summary>Idle time (seconds) after which a session's history is dropped. 0 = never.</summary>
+    public int SessionTtlSeconds { get; set; } = 3600;
+
+    /// <summary>Stored messages per session; oldest whole rounds are dropped. 0 = unlimited.</summary>
+    public int MaxHistoryMessages { get; set; } = 100;
+
+    /// <summary>Request body limit in bytes for POST endpoints. 0 = unlimited.</summary>
+    public int MaxBodyBytes { get; set; } = 1 << 20;
+
+    /// <summary>POST /api/chat requests per client IP per minute. 0 = unlimited.</summary>
+    public int RateLimitPerMinute { get; set; } = 60;
+
+    /// <summary>
+    /// Opt in to tools with side effects (trigger_gc, set_log_level, clear_cache, and
+    /// non-GET/HEAD/OPTIONS requests through test_endpoint / batch_test_endpoints).
+    /// Off by default: those tools are hidden from the LLM and refused.
+    /// </summary>
+    public bool AllowMutatingTools { get; set; }
+
     public LLMConfig LLM { get; set; } = new();
 
-    public static AgentConfig FromEnvironment() => new()
-    {
-        Enabled = Env("ENABLED", "true") != "false",
-        BasePath = Env("BASE_PATH", "/agent"),
-        LLM = LLMConfig.FromEnvironment(),
-    };
+    public static AgentConfig FromEnvironment() => new AgentConfig().ApplyEnvironment();
 
-    private static string Env(string key, string def) =>
-        Environment.GetEnvironmentVariable($"DEBUG_AGENT__{key}") ??
-        Environment.GetEnvironmentVariable(key) ??
-        (key == "LLM_API_KEY" ? Environment.GetEnvironmentVariable("OPENAI_API_KEY") : null) ?? def;
+    /// <summary>
+    /// Overrides every agent-level setting from the environment. Agent options are read from
+    /// DEBUG_AGENT__NAME and DEBUG_AGENT_NAME; Enabled/BasePath also honour the legacy bare names.
+    /// </summary>
+    internal AgentConfig ApplyEnvironment()
+    {
+        Enabled = EnvBool("ENABLED", Enabled, legacyPlainName: true);
+        BasePath = Env("BASE_PATH", BasePath, legacyPlainName: true);
+        ApiKey = Env("API_KEY", ApiKey);
+        CorsOrigin = Env("CORS_ORIGIN", CorsOrigin);
+        MaxSessions = EnvInt("MAX_SESSIONS", MaxSessions);
+        SessionTtlSeconds = EnvInt("SESSION_TTL_SECONDS", SessionTtlSeconds);
+        MaxHistoryMessages = EnvInt("MAX_HISTORY", MaxHistoryMessages);
+        MaxBodyBytes = EnvInt("MAX_BODY_BYTES", MaxBodyBytes);
+        RateLimitPerMinute = EnvInt("RATE_LIMIT", RateLimitPerMinute);
+        AllowMutatingTools = EnvBool("ALLOW_MUTATING_TOOLS", AllowMutatingTools, legacyPlainName: false);
+        return this;
+    }
+
+    private static string Env(string key, string def, bool legacyPlainName = false)
+    {
+        var value = Environment.GetEnvironmentVariable($"DEBUG_AGENT__{key}")
+                    ?? Environment.GetEnvironmentVariable($"DEBUG_AGENT_{key}")
+                    ?? (legacyPlainName ? Environment.GetEnvironmentVariable(key) : null);
+        return string.IsNullOrEmpty(value) ? def : value;
+    }
+
+    // Invalid or negative values fall back to the default.
+    internal static int EnvInt(string key, int def)
+    {
+        var value = Env(key, "");
+        return int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var n) && n >= 0 ? n : def;
+    }
+
+    private static bool EnvBool(string key, bool def, bool legacyPlainName)
+    {
+        return TryParseBool(Env(key, "", legacyPlainName), out var value) ? value : def;
+    }
+
+    /// <summary>
+    /// Accepts the same tokens as Go's strconv.ParseBool (1/t/TRUE/0/f/FALSE, any case).
+    /// Unrecognised values report false so the caller keeps its default.
+    /// </summary>
+    internal static bool TryParseBool(string? value, out bool result)
+    {
+        switch (value?.ToLowerInvariant())
+        {
+            case "1":
+            case "t":
+            case "true":
+                result = true;
+                return true;
+            case "0":
+            case "f":
+            case "false":
+                result = false;
+                return true;
+            default:
+                result = false;
+                return false;
+        }
+    }
 }
 
 public class LLMConfig
 {
     public string BaseUrl { get; set; } = "https://open.bigmodel.cn/api/coding/paas/v4";
+
+    /// <summary>LLM provider key. Never serialized.</summary>
+    [JsonIgnore]
     public string ApiKey { get; set; } = "";
+
     public string Model { get; set; } = "glm-5.2";
     public double Temperature { get; set; } = 0.3;
     public int MaxTokens { get; set; } = 4096;
@@ -45,6 +146,17 @@ public class LLMConfig
         ContextWindowTokens = int.Parse(Env("LLM_CONTEXT_WINDOW_TOKENS", "100000")),
         MaxRetries = int.Parse(Env("LLM_MAX_RETRIES", "3")),
     };
+
+    /// <summary>Applies LLM environment overrides (key, model, base URL) on top of bound values.</summary>
+    internal void ApplyEnvironmentOverrides()
+    {
+        var key = Env("LLM_API_KEY", "");
+        if (!string.IsNullOrEmpty(key)) ApiKey = key;
+        var model = Env("LLM_MODEL", "");
+        if (!string.IsNullOrEmpty(model)) Model = model;
+        var baseUrl = Env("LLM_BASE_URL", "");
+        if (!string.IsNullOrEmpty(baseUrl)) BaseUrl = baseUrl;
+    }
 
     private static string Env(string key, string def) =>
         Environment.GetEnvironmentVariable($"DEBUG_AGENT__{key}") ??

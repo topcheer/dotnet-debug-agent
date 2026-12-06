@@ -28,7 +28,7 @@ public static class RuntimeInspector
         };
     }
 
-    [DebugTool("trigger_gc", "Trigger garbage collection and show before/after comparison")]
+    [DebugTool("trigger_gc", "Trigger garbage collection and show before/after comparison", Mutating = true)]
     public static object TriggerGc()
     {
         var before = GC.GetTotalMemory(false);

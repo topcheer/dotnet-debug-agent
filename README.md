@@ -121,6 +121,7 @@ Query recent application logs captured by the built-in in-memory ring buffer (50
 | `search_logs` | Search log messages by keyword |
 | `get_log_stats` | Log statistics: count by level, top categories, time range |
 | `get_log_levels` | Show configured log levels per category |
+| `set_log_level` | **Mutating** (opt-in): set the minimum level the agent's log capture records, per category or for all |
 
 ### EF Core (EfCoreInspector)
 
@@ -142,6 +143,7 @@ Inspect `IMemoryCache` contents via reflection.
 | `get_cache_keys` | List all keys in the in-memory cache |
 | `get_cache_stats` | Get cache entry count and internal statistics |
 | `get_cache_value` | Get the value of a specific cache key |
+| `clear_cache` | **Mutating** (opt-in): remove every entry from the application's `IMemoryCache` |
 
 ### Background Services (BackgroundServiceInspector)
 
@@ -162,7 +164,7 @@ Inspect CLR runtime: memory, GC, thread pool, and process info.
 | `get_gc_info` | GC generation sizes, LOH, pinned object count |
 | `get_thread_pool_info` | Thread pool worker and IO threads, queue length |
 | `get_process_info` | Process ID, uptime, CPU, thread count |
-| `force_gc` | Trigger a full garbage collection (Gen 0-2) |
+| `trigger_gc` | Trigger garbage collection and show before/after comparison (**mutating**, opt-in) |
 
 ### HTTP Requests (HttpInspector)
 
@@ -316,6 +318,14 @@ Capture and compare runtime state snapshots to track changes over time.
   "DebugAgent": {
     "Enabled": true,
     "BasePath": "/agent",
+    "ApiKey": "",
+    "CorsOrigin": "*",
+    "MaxSessions": 200,
+    "SessionTtlSeconds": 3600,
+    "MaxHistoryMessages": 100,
+    "MaxBodyBytes": 1048576,
+    "RateLimitPerMinute": 60,
+    "AllowMutatingTools": false,
     "Llm": {
       "Provider": "openai",
       "Model": "gpt-4o",
@@ -326,14 +336,58 @@ Capture and compare runtime state snapshots to track changes over time.
 }
 ```
 
-Or via environment variables:
+Every setting can also be set with an environment variable, which always overrides
+`appsettings.json`. Use the `DEBUG_AGENT__` prefix (or the plain name where listed):
+
+| Env Var | Default | Description |
+|---------|---------|-------------|
+| `DEBUG_AGENT__ENABLED` / `DEBUG_AGENT_ENABLED` | `true` | Set `false` to make every `/agent` route answer 404 |
+| `DEBUG_AGENT__BASE_PATH` / `DEBUG_AGENT_BASE_PATH` | `/agent` | Mount path |
+| `DEBUG_AGENT__API_KEY` / `DEBUG_AGENT_API_KEY` | *(empty = no auth)* | When set, the UI and all `/agent/api/*` require this key |
+| `DEBUG_AGENT__CORS_ORIGIN` / `DEBUG_AGENT_CORS_ORIGIN` | `*` | `Access-Control-Allow-Origin`; with an API key set, `*` means same-origin only |
+| `DEBUG_AGENT__MAX_SESSIONS` / `DEBUG_AGENT_MAX_SESSIONS` | `200` | In-memory session cap (least-recently-active evicted first); `0` = unlimited |
+| `DEBUG_AGENT__SESSION_TTL_SECONDS` / `DEBUG_AGENT_SESSION_TTL_SECONDS` | `3600` | Drop a session's history after this much inactivity; `0` = never |
+| `DEBUG_AGENT__MAX_HISTORY` / `DEBUG_AGENT_MAX_HISTORY` | `100` | Stored messages per session (oldest whole rounds dropped); `0` = unlimited |
+| `DEBUG_AGENT__MAX_BODY_BYTES` / `DEBUG_AGENT_MAX_BODY_BYTES` | `1048576` | Request body limit for POST endpoints (413 beyond); `0` = unlimited |
+| `DEBUG_AGENT__RATE_LIMIT` / `DEBUG_AGENT_RATE_LIMIT` | `60` | `POST /agent/api/chat` requests per client IP per minute (429 beyond); `0` = unlimited |
+| `DEBUG_AGENT__ALLOW_MUTATING_TOOLS` / `DEBUG_AGENT_ALLOW_MUTATING_TOOLS` | `false` | Opt in to tools with side effects: `trigger_gc`, `set_log_level`, `clear_cache`, and non-GET/HEAD/OPTIONS requests through `test_endpoint` / `batch_test_endpoints` |
+| `LLM_BASE_URL` | `https://open.bigmodel.cn/api/coding/paas/v4` | LLM endpoint |
+| `LLM_API_KEY` (or `OPENAI_API_KEY`) | (required) | LLM provider key |
+| `LLM_MODEL` | `glm-5.2` | Model name |
+| `LLM_MAX_TOOL_ROUNDS` | `25` | Max tool-calling rounds |
+| `LLM_CONTEXT_WINDOW_TOKENS` | `100000` | Context window size |
+
+### Troubleshooting is read-only by default
+
+Only read-only tools are offered to the model. Mutating tools are hidden from the
+tool list and refused with a `disabled` error until `DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true`
+(or `"AllowMutatingTools": true` in the `DebugAgent` section of `appsettings.json`).
+Endpoint testing still works for `GET`/`HEAD`/`OPTIONS` and only ever targets
+the app's own port — `path` must be relative (`/api/...`); the base URL is fixed.
+Starting without `DEBUG_AGENT_API_KEY` logs a one-line warning to stderr; it does
+not change behaviour.
+
+> **Upgrade note (breaking):** before this change the mutating tools above were
+available by default. After upgrading they are hidden from the model and refused
+with a `disabled` error; calls with `POST`/`PUT`/`PATCH`/`DELETE` through the
+endpoint-testing tools are refused in the same way. Set
+`DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true` to restore the previous behaviour.
+
+### Security in production
+
+By default the agent has **no authentication** and allows any origin — fine on a
+developer laptop, not on a reachable port. Before exposing it:
 
 ```bash
-DEBUG_AGENT__ENABLED=true
-DEBUG_AGENT__BASE_PATH=/agent
-DEBUG_AGENT__LLM__API_KEY=sk-...
-DEBUG_AGENT__LLM__MODEL=gpt-4o
+export DEBUG_AGENT_API_KEY=$(openssl rand -hex 32)   # required on every agent route
+export DEBUG_AGENT_ENABLED=false                     # or switch it off entirely in prod
 ```
+
+With a key set, present it as `Authorization: Bearer <key>`, `X-API-Key: <key>`,
+or open the UI as `/agent?api_key=<key>` (the page then sends it as a Bearer
+header). CORS becomes same-origin only unless `DEBUG_AGENT_CORS_ORIGIN` names an
+explicit origin. `POST /api/chat` is rate-limited per client IP (first
+`X-Forwarded-For` hop when behind a proxy — only trust it behind one you control).
 
 ## Demo Application
 

@@ -150,4 +150,32 @@ public static class LoggingInspector
             note = "Configure log levels in Logging:LogLevel section of appsettings.json",
         };
     }
+
+    [DebugTool("set_log_level", "Set the minimum level the agent's log capture records, for one logger category or (category \"Default\") for all", Mutating = true)]
+    public static object SetLogLevel(
+        [ToolParam("Logger category (e.g. \"MyApp.Orders.OrderService\"), or \"Default\" for every category")] string category,
+        [ToolParam("Minimum level: Trace, Debug, Information, Warning, Error or Critical")] string level)
+    {
+        var provider = AgentContext.Services?.GetService<InMemoryLoggerProvider>();
+        if (provider == null)
+            return new { error = "InMemoryLoggerProvider not registered" };
+
+        category = category?.Trim() ?? "";
+        if (category.Length == 0)
+            return new { error = "category is required" };
+
+        if (!Enum.TryParse<LogLevel>(level?.Trim() ?? "", ignoreCase: true, out var parsed) || !Enum.IsDefined(parsed))
+            return new { error = $"invalid level \"{level}\": must be Trace, Debug, Information, Warning, Error or Critical" };
+
+        var isDefault = category is "Default" or "*";
+        provider.SetMinimumLevel(isDefault ? null : category, parsed);
+
+        return new
+        {
+            category = isDefault ? "Default" : category,
+            level = parsed.ToString(),
+            status = "updated",
+            note = "Applies to the agent's log capture only; the application's own Logging:LogLevel rules still apply.",
+        };
+    }
 }

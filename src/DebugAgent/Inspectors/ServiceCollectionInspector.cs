@@ -141,11 +141,19 @@ public static class ServiceCollectionInspector
 /// </summary>
 public static class ServiceDescriptorCache
 {
-    public static List<ServiceDescriptor> Descriptors { get; } = new();
+    private static IReadOnlyList<ServiceDescriptor> _descriptors = Array.Empty<ServiceDescriptor>();
+
+    /// <summary>
+    /// Immutable snapshot of the last captured IServiceCollection. The reference is
+    /// swapped atomically so concurrent readers (inspectors, parallel requests, tests)
+    /// never observe a list being mutated.
+    /// </summary>
+    public static IReadOnlyList<ServiceDescriptor> Descriptors => _descriptors;
 
     public static void Capture(IServiceCollection services)
     {
-        Descriptors.Clear();
-        Descriptors.AddRange(services);
+        var snapshot = new ServiceDescriptor[services.Count];
+        services.CopyTo(snapshot, 0);
+        _descriptors = snapshot;
     }
 }

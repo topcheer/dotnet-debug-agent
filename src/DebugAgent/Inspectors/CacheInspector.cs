@@ -105,6 +105,40 @@ public static class CacheInspector
         return new { error = $"Key '{key}' not found in cache. Use get_cache_keys to list all keys." };
     }
 
+    [DebugTool("clear_cache", "Remove all entries from the application's IMemoryCache", Mutating = true)]
+    public static object ClearCache()
+    {
+        var cache = AgentContext.Services?.GetService<IMemoryCache>();
+        if (cache == null)
+            return new { error = "IMemoryCache not registered" };
+
+        var before = GetCacheKeysViaReflection(cache).Count;
+
+        // MemoryCache.Compact(1.0) evicts every entry; fall back to reflection for
+        // other IMemoryCache implementations that expose the same method.
+        if (cache is MemoryCache memoryCache)
+        {
+            memoryCache.Compact(1.0);
+        }
+        else
+        {
+            var compact = cache.GetType().GetMethod("Compact", BindingFlags.Public | BindingFlags.Instance, null, new[] { typeof(double) }, null);
+            if (compact == null)
+                return new { error = $"{cache.GetType().Name} does not support Compact; entries were left untouched" };
+            compact.Invoke(cache, new object[] { 1.0 });
+        }
+
+        var remaining = GetCacheKeysViaReflection(cache).Count;
+        return new
+        {
+            cache_type = cache.GetType().Name,
+            entries_before = before,
+            removed = Math.Max(0, before - remaining),
+            remaining,
+            status = "cleared",
+        };
+    }
+
     private static List<object> GetCacheKeysViaReflection(IMemoryCache cache)
     {
         var keys = new List<object>();

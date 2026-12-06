@@ -1,8 +1,10 @@
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
-using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
 namespace DebugAgents;
@@ -14,12 +16,6 @@ public static class DebugAgentExtensions
     /// </summary>
     public static IServiceCollection AddDebugAgent(this IServiceCollection services, AgentConfig? config = null)
     {
-        // ggcode promotional message — shown once on first registration
-        Console.WriteLine("");
-        Console.WriteLine("  This package was built with ggcode — an AI coding assistant.");
-        Console.WriteLine("  https://github.com/topcheer/ggcode");
-        Console.WriteLine("");
-
         var cfg = config ?? AgentConfig.FromEnvironment();
         services.AddSingleton(cfg);
         services.AddSingleton<DebugEngine>();
@@ -29,15 +25,25 @@ public static class DebugAgentExtensions
     }
 
     /// <summary>
-    /// Add the Debug Agent using IConfiguration (binds from appsettings.json).
+    /// Add the Debug Agent using IConfiguration (binds the "DebugAgent" section of appsettings.json).
+    /// Environment variables always override appsettings values.
     /// </summary>
     public static IServiceCollection AddDebugAgent(this IServiceCollection services, IConfiguration configuration)
     {
         var section = configuration.GetSection("DebugAgent");
         var cfg = new AgentConfig
         {
-            Enabled = section["Enabled"] != "false",
+            // JSON false binds as "False", so compare by value, not by string.
+            Enabled = AgentConfig.TryParseBool(section["Enabled"], out var enabled) ? enabled : true,
             BasePath = section["BasePath"] ?? "/agent",
+            ApiKey = Setting("ApiKey") ?? "",
+            CorsOrigin = Setting("CorsOrigin") ?? "*",
+            MaxSessions = IntSetting("MaxSessions", 200),
+            SessionTtlSeconds = IntSetting("SessionTtlSeconds", 3600),
+            MaxHistoryMessages = IntSetting("MaxHistoryMessages", 100),
+            MaxBodyBytes = IntSetting("MaxBodyBytes", 1 << 20),
+            RateLimitPerMinute = IntSetting("RateLimitPerMinute", 60),
+            AllowMutatingTools = AgentConfig.TryParseBool(section["AllowMutatingTools"], out var allowMutating) && allowMutating,
             LLM = new LLMConfig
             {
                 BaseUrl = section["Llm:BaseUrl"] ?? "https://open.bigmodel.cn/api/coding/paas/v4",
@@ -52,25 +58,21 @@ public static class DebugAgentExtensions
             }
         };
 
-        // Environment variables always override appsettings
-        var envKey = Environment.GetEnvironmentVariable("DEBUG_AGENT__LLM_API_KEY")
-                     ?? Environment.GetEnvironmentVariable("LLM_API_KEY")
-                     ?? Environment.GetEnvironmentVariable("OPENAI_API_KEY");
-        if (!string.IsNullOrEmpty(envKey)) cfg.LLM.ApiKey = envKey;
-
-        var envModel = Environment.GetEnvironmentVariable("DEBUG_AGENT__LLM_MODEL")
-                       ?? Environment.GetEnvironmentVariable("LLM_MODEL");
-        if (!string.IsNullOrEmpty(envModel)) cfg.LLM.Model = envModel;
-
-        var envBaseUrl = Environment.GetEnvironmentVariable("DEBUG_AGENT__LLM_BASE_URL")
-                         ?? Environment.GetEnvironmentVariable("LLM_BASE_URL");
-        if (!string.IsNullOrEmpty(envBaseUrl)) cfg.LLM.BaseUrl = envBaseUrl;
+        cfg.ApplyEnvironment();
+        cfg.LLM.ApplyEnvironmentOverrides();
 
         return services.AddDebugAgent(cfg);
+
+        string? Setting(string key) => string.IsNullOrEmpty(section[key]) ? null : section[key];
+
+        // Invalid or negative values fall back to the default.
+        int IntSetting(string key, int def) =>
+            int.TryParse(section[key], out var n) && n >= 0 ? n : def;
     }
 
     /// <summary>
-    /// Map the Debug Agent endpoints.
+    /// Map the Debug Agent endpoints. Nothing is mapped when <see cref="AgentConfig.Enabled"/>
+    /// is false, so every agent route answers 404.
     /// SSE events: content, tool_start, tool_result, done, error, context_compressed
     /// </summary>
     public static WebApplication MapDebugAgent(this WebApplication app, string? basePath = null)
@@ -78,38 +80,69 @@ public static class DebugAgentExtensions
         AgentContext.Initialize(app);
 
         var cfg = app.Services.GetRequiredService<AgentConfig>();
-        var path = basePath ?? cfg.BasePath;
-        var engine = app.Services.GetRequiredService<DebugEngine>();
-        var sessionId = $"session-{Guid.NewGuid():N}".Substring(0, 16);
+        if (!cfg.Enabled)
+        {
+            return app;
+        }
 
-        // CORS middleware — applies to all agent routes
+        var path = NormalizeBasePath(basePath ?? cfg.BasePath);
+        var engine = app.Services.GetRequiredService<DebugEngine>();
+        var limiter = new RateLimiter(cfg.RateLimitPerMinute);
+
+        // CORS + auth gate — applies to the UI and every route under the base path.
         app.Use(async (ctx, next) =>
         {
-            if (ctx.Request.Path.StartsWithSegments(path))
+            if (!ctx.Request.Path.StartsWithSegments(path))
             {
-                ctx.Response.Headers.AccessControlAllowOrigin = "*";
-                ctx.Response.Headers.AccessControlAllowMethods = "GET, POST, OPTIONS";
-                ctx.Response.Headers.AccessControlAllowHeaders = "Content-Type, Authorization";
-
-                if (ctx.Request.Method == "OPTIONS")
-                {
-                    ctx.Response.StatusCode = 204;
-                    return;
-                }
+                await next();
+                return;
             }
+
+            ApplyCors(ctx.Response, cfg);
+
+            // Preflight never requires auth: browsers send no custom headers here.
+            if (HttpMethods.IsOptions(ctx.Request.Method))
+            {
+                ctx.Response.StatusCode = StatusCodes.Status204NoContent;
+                return;
+            }
+
+            if (!RequestGuard.IsAuthorized(ctx.Request, cfg.ApiKey))
+            {
+                await WriteJsonAsync(ctx, StatusCodes.Status401Unauthorized, new { error = "unauthorized" });
+                return;
+            }
+
             await next();
         });
 
         // Chat UI
         app.MapGet(path, () => Results.Text(ChatPage.Html, "text/html"));
 
-        // SSE streaming chat endpoint
+        // SSE streaming chat endpoint:
+        // method → rate limit → body limit/parse → engine
         app.MapPost($"{path}/api/chat", async (HttpContext ctx) =>
         {
-            using var reader = new StreamReader(ctx.Request.Body);
-            var body = JsonSerializer.Deserialize<JsonElement>(await reader.ReadToEndAsync());
-            var message = body.GetProperty("message").GetString()!;
-            var sid = body.TryGetProperty("sessionId", out var sidEl) ? sidEl.GetString() ?? sessionId : sessionId;
+            if (!limiter.Allow(RequestGuard.ClientIp(ctx.Request)))
+            {
+                await WriteJsonAsync(ctx, StatusCodes.Status429TooManyRequests, new { error = "rate limit exceeded, retry later" });
+                return;
+            }
+
+            var (ok, body) = await RequestGuard.ReadBodyAsync(ctx, cfg.MaxBodyBytes);
+            if (!ok)
+            {
+                await WriteJsonAsync(ctx, StatusCodes.Status413PayloadTooLarge, new { error = "request body too large" });
+                return;
+            }
+
+            if (!TryParseBody(body, out var message, out var sid))
+            {
+                await WriteJsonAsync(ctx, StatusCodes.Status400BadRequest, new { error = "invalid JSON body" });
+                return;
+            }
+
+            sid = string.IsNullOrEmpty(sid) ? NewSessionId() : sid;
 
             ctx.Response.ContentType = "text/event-stream";
             ctx.Response.Headers.CacheControl = "no-cache";
@@ -120,8 +153,8 @@ public static class DebugAgentExtensions
                 OnContent = async chunk =>
                 {
                     // JSON-encode so newlines survive SSE transport
-                    var json = JsonSerializer.Serialize(chunk);
-                    await ctx.Response.WriteAsync($"event: content\ndata: {json}\n\n");
+                    var encoded = JsonSerializer.Serialize(chunk);
+                    await ctx.Response.WriteAsync($"event: content\ndata: {encoded}\n\n");
                     await ctx.Response.Body.FlushAsync();
                 },
                 OnToolStart = async toolName =>
@@ -158,24 +191,253 @@ public static class DebugAgentExtensions
         // Clear conversation
         app.MapPost($"{path}/api/clear", async (HttpContext ctx) =>
         {
-            using var reader = new StreamReader(ctx.Request.Body);
-            var body = JsonSerializer.Deserialize<JsonElement>(await reader.ReadToEndAsync());
-            var sid = body.TryGetProperty("sessionId", out var sidEl) ? sidEl.GetString() ?? sessionId : sessionId;
-            engine.ClearSession(sid);
-            return Results.Json(new { status = "cleared" });
+            var (ok, body) = await RequestGuard.ReadBodyAsync(ctx, cfg.MaxBodyBytes);
+            if (!ok)
+            {
+                await WriteJsonAsync(ctx, StatusCodes.Status413PayloadTooLarge, new { error = "request body too large" });
+                return;
+            }
+
+            if (!TryParseBody(body, out _, out var sid))
+            {
+                await WriteJsonAsync(ctx, StatusCodes.Status400BadRequest, new { error = "invalid JSON body" });
+                return;
+            }
+
+            if (!string.IsNullOrEmpty(sid))
+                engine.ClearSession(sid);
+
+            await WriteJsonAsync(ctx, StatusCodes.Status200OK, new { status = "cleared" });
         });
 
         // Health
-        app.MapGet($"{path}/api/health", () =>
-            Results.Json(new { status = "ok", agent = "dotnet-debug-agent" }));
+        app.MapGet($"{path}/api/health", (HttpContext ctx) =>
+            WriteJsonAsync(ctx, StatusCodes.Status200OK, new { status = "ok", agent = "dotnet-debug-agent" }));
 
         // Tools listing
-        app.MapGet($"{path}/api/tools", () =>
-        {
-            var schemas = GlobalRegistry.Instance.AllSchemas();
-            return Results.Json(new { tools = schemas });
-        });
+        app.MapGet($"{path}/api/tools", (HttpContext ctx) =>
+            WriteJsonAsync(ctx, StatusCodes.Status200OK, new { tools = GlobalRegistry.Instance.AllSchemas() }));
 
         return app;
+    }
+
+    private static string NormalizeBasePath(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return "/agent";
+        return path.Length > 1 ? path.TrimEnd('/') : path;
+    }
+
+    private static string NewSessionId() => $"session-{Guid.NewGuid():N}";
+
+    // Mirrors the Go decoder: malformed JSON, a non-object body or a wrongly typed
+    // field all fail, so the caller answers 400.
+    private static bool TryParseBody(string body, out string message, out string? sessionId)
+    {
+        message = "";
+        sessionId = null;
+        if (!RequestGuard.TryParseJsonObject(body, out var json)) return false;
+        if (!RequestGuard.TryReadString(json, "message", out var parsedMessage)) return false;
+        message = parsedMessage ?? "";
+        return RequestGuard.TryReadString(json, "sessionId", out sessionId);
+    }
+
+    /// <summary>
+    /// Applies the configured CORS policy. With auth enabled and the default wildcard origin,
+    /// no CORS headers are emitted (same-origin only), because a wildcard origin must never be
+    /// combined with a bearer-protected endpoint.
+    /// </summary>
+    internal static void ApplyCors(HttpResponse response, AgentConfig cfg)
+    {
+        var origin = string.IsNullOrEmpty(cfg.CorsOrigin) ? "*" : cfg.CorsOrigin;
+        if (!string.IsNullOrEmpty(cfg.ApiKey) && origin == "*")
+        {
+            return;
+        }
+
+        response.Headers.AccessControlAllowOrigin = origin;
+        response.Headers.AccessControlAllowMethods = "GET, POST, OPTIONS";
+        response.Headers.AccessControlAllowHeaders = "Content-Type, Authorization, X-API-Key";
+        if (origin != "*")
+        {
+            response.Headers.Append("Vary", "Origin");
+        }
+    }
+
+    private static async Task WriteJsonAsync(HttpContext ctx, int statusCode, object value)
+    {
+        ctx.Response.ContentType = "application/json";
+        ctx.Response.StatusCode = statusCode;
+        // Serialize first, then write raw UTF-8 bytes: Response.WriteAsync(string)
+        // takes a text-writer path that requires PipeWriter.UnflushedBytes, which
+        // older TestHost implementations lack when run on a newer runtime.
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(value);
+        ctx.Response.ContentLength = bytes.Length;
+        await ctx.Response.Body.WriteAsync(bytes);
+    }
+}
+
+/// <summary>
+/// Request-level guards shared by the agent endpoints: authentication, client IP
+/// resolution, bounded body reads and JSON parsing.
+/// </summary>
+internal static class RequestGuard
+{
+    /// <summary>
+    /// Reports whether the request carries the configured API key (X-API-Key header,
+    /// Authorization: Bearer header, or api_key query parameter). An empty configured key
+    /// disables auth entirely. The comparison is constant-time.
+    /// </summary>
+    public static bool IsAuthorized(HttpRequest request, string apiKey)
+    {
+        if (string.IsNullOrEmpty(apiKey)) return true;
+
+        var presented = request.Headers["X-API-Key"].ToString();
+        if (string.IsNullOrEmpty(presented))
+        {
+            var auth = request.Headers.Authorization.ToString();
+            if (auth.StartsWith("Bearer ", StringComparison.Ordinal))
+            {
+                presented = auth.Substring("Bearer ".Length).Trim();
+            }
+        }
+
+        if (string.IsNullOrEmpty(presented))
+        {
+            presented = request.Query["api_key"].ToString();
+        }
+
+        if (string.IsNullOrEmpty(presented)) return false;
+
+        return CryptographicOperations.FixedTimeEquals(
+            Encoding.UTF8.GetBytes(presented), Encoding.UTF8.GetBytes(apiKey));
+    }
+
+    /// <summary>
+    /// Client IP for rate limiting: the first X-Forwarded-For hop (set by your proxy),
+    /// otherwise the remote address. Spoofable when not behind a trusted proxy.
+    /// </summary>
+    public static string ClientIp(HttpRequest request)
+    {
+        var forwarded = request.Headers["X-Forwarded-For"].ToString();
+        if (!string.IsNullOrEmpty(forwarded))
+        {
+            var comma = forwarded.IndexOf(',');
+            return (comma >= 0 ? forwarded.Substring(0, comma) : forwarded).Trim();
+        }
+
+        return request.HttpContext.Connection.RemoteIpAddress?.ToString() ?? "";
+    }
+
+    /// <summary>
+    /// Reads the request body up to <paramref name="maxBytes"/> (0 = unlimited), never
+    /// buffering more than one chunk past the limit. Returns false when the body exceeds
+    /// the limit, so the caller can answer 413.
+    /// </summary>
+    public static async Task<(bool Ok, string Body)> ReadBodyAsync(HttpContext ctx, long maxBytes)
+    {
+        // Fast reject on the declared length before reading anything.
+        if (maxBytes > 0 && ctx.Request.ContentLength > maxBytes) return (false, "");
+
+        using var buffer = new MemoryStream();
+        var chunk = new byte[8192];
+        int read;
+        while ((read = await ctx.Request.Body.ReadAsync(chunk.AsMemory(0, ReadSize(chunk.Length, maxBytes, buffer.Length)))) > 0)
+        {
+            if (maxBytes > 0 && buffer.Length + read > maxBytes) return (false, "");
+            buffer.Write(chunk, 0, read);
+        }
+
+        return (true, Encoding.UTF8.GetString(buffer.ToArray()));
+
+        // One byte past the limit is enough to detect an oversized body.
+        static int ReadSize(int capacity, long maxBytes, long buffered) =>
+            (int)Math.Min(capacity, maxBytes > 0 ? maxBytes - buffered + 1 : capacity);
+    }
+
+    /// <summary>Parses a JSON object body. Anything else (malformed, non-object) fails.</summary>
+    public static bool TryParseJsonObject(string body, out JsonElement root)
+    {
+        try
+        {
+            root = JsonSerializer.Deserialize<JsonElement>(body.TrimStart('\uFEFF'));
+        }
+        catch (JsonException)
+        {
+            root = default;
+            return false;
+        }
+
+        return root.ValueKind == JsonValueKind.Object;
+    }
+
+    /// <summary>
+    /// Reads a string property (null when absent or JSON null). Returns false when the
+    /// property is present with a non-string value.
+    /// </summary>
+    public static bool TryReadString(JsonElement obj, string name, out string? value)
+    {
+        value = null;
+        if (!obj.TryGetProperty(name, out var element) || element.ValueKind == JsonValueKind.Null) return true;
+        if (element.ValueKind != JsonValueKind.String) return false;
+        value = element.GetString();
+        return true;
+    }
+}
+
+/// <summary>
+/// Fixed 1-minute window rate limiter keyed by client IP. The table is reset when it
+/// exceeds <see cref="MaxTrackedClients"/> entries to bound memory under address spraying.
+/// </summary>
+internal sealed class RateLimiter
+{
+    internal const int WindowMs = 60_000;
+
+    private readonly int _limit;
+    private readonly int _maxTracked;
+    private readonly Func<long> _now;
+    private readonly object _gate = new();
+    private readonly Dictionary<string, (long WindowStartMs, int Count)> _hits = new();
+
+    public RateLimiter(int perMinute, int maxTrackedClients = 10000, Func<long>? clock = null)
+    {
+        _limit = perMinute;
+        _maxTracked = maxTrackedClients;
+        _now = clock ?? (static () => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+    }
+
+    /// <summary>Configured limit; 0 disables limiting.</summary>
+    public int Limit => _limit;
+
+    public bool Allow(string clientIp)
+    {
+        if (_limit <= 0) return true;
+
+        var now = _now();
+        lock (_gate)
+        {
+            // Bound memory: reset the table if an attacker sprays source addresses.
+            if (_hits.Count > _maxTracked)
+            {
+                _hits.Clear();
+            }
+
+            if (!_hits.TryGetValue(clientIp, out var window) || now - window.WindowStartMs >= WindowMs)
+            {
+                _hits[clientIp] = (now, 1);
+                return true;
+            }
+
+            window.Count++;
+            _hits[clientIp] = window;
+            return window.Count <= _limit;
+        }
+    }
+
+    internal int TrackedClients
+    {
+        get
+        {
+            lock (_gate) return _hits.Count;
+        }
     }
 }

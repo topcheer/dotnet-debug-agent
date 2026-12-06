@@ -35,3 +35,6 @@ jobs:
             fi
             echo "OK: DebugAgent.dll built for ${tfm}"
           done
+
+      - name: Test
+        run: dotnet test tests/DebugAgent.Tests/DebugAgent.Tests.csproj --configuration Release
