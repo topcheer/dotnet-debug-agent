@@ -3,7 +3,7 @@
 An AI-powered runtime debugging agent that embeds directly into your ASP.NET Core application. Add one package reference, configure an LLM key, and chat with your live app at `/agent` to inspect DI services, configuration, health checks, logs, EF Core, cache, endpoints, memory, GC, and much more.
 
 [![NuGet](https://img.shields.io/nuget/v/DebugAgent.svg)](https://www.nuget.org/packages/DebugAgent/)
-![Tools](https://img.shields.io/badge/tools-70-blue)
+![Tools](https://img.shields.io/badge/tools-72-blue)
 ![Inspectors](https://img.shields.io/badge/inspectors-24-green)
 ![.NET](https://img.shields.io/badge/.NET-8.0%2B-512BD4)
 ![NuGet](https://img.shields.io/badge/NuGet-DebugAgent-004880)
@@ -70,7 +70,7 @@ dotnet run
 # Open http://localhost:5000/agent
 ```
 
-## Inspectors & Tools (70 tools across 24 inspectors)
+## Inspectors & Tools (72 tools across 24 inspectors)
 
 ### DI Container (ServiceCollectionInspector)
 
@@ -121,7 +121,7 @@ Query recent application logs captured by the built-in in-memory ring buffer (50
 | `search_logs` | Search log messages by keyword |
 | `get_log_stats` | Log statistics: count by level, top categories, time range |
 | `get_log_levels` | Show configured log levels per category |
-| `set_log_level` | **Mutating** (opt-in): set the minimum level the agent's log capture records, per category or for all |
+| `set_log_level` | Set the minimum level the agent's log capture records, per category or for all *(mutating: hidden unless `DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true`)* |
 
 ### EF Core (EfCoreInspector)
 
@@ -143,7 +143,7 @@ Inspect `IMemoryCache` contents via reflection.
 | `get_cache_keys` | List all keys in the in-memory cache |
 | `get_cache_stats` | Get cache entry count and internal statistics |
 | `get_cache_value` | Get the value of a specific cache key |
-| `clear_cache` | **Mutating** (opt-in): remove every entry from the application's `IMemoryCache` |
+| `clear_cache` | Remove every entry from the application's `IMemoryCache` *(mutating: hidden unless `DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true`)* |
 
 ### Background Services (BackgroundServiceInspector)
 
@@ -160,11 +160,13 @@ Inspect CLR runtime: memory, GC, thread pool, and process info.
 
 | Tool | Description |
 |------|-------------|
-| `get_memory_summary` | Managed memory, working set, GC counts |
-| `get_gc_info` | GC generation sizes, LOH, pinned object count |
 | `get_thread_pool_info` | Thread pool worker and IO threads, queue length |
 | `get_process_info` | Process ID, uptime, CPU, thread count |
-| `trigger_gc` | Trigger garbage collection and show before/after comparison (**mutating**, opt-in) |
+| `trigger_gc` | Trigger garbage collection and show before/after comparison *(mutating: hidden unless `DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true`)* |
+| `get_disk_usage` | Get disk usage for current working directory |
+| `get_environment_variables` | List environment variables (potential secrets masked) |
+| `get_memory_stats` | Get .NET memory statistics: GC, working set, managed heap |
+| `get_runtime_info` | Get .NET runtime info: version, framework, GC mode |
 
 ### HTTP Requests (HttpInspector)
 
@@ -174,7 +176,6 @@ Track HTTP requests passing through the middleware pipeline.
 |------|-------------|
 | `get_recent_requests` | Recent HTTP requests (method, path, status, duration) |
 | `get_request_stats` | Request statistics: count by status code, avg duration |
-| `get_slow_requests` | Requests slower than a threshold (default 500ms) |
 | `get_error_requests` | Requests with 4xx/5xx status codes |
 
 ### Security (SecurityInspector)
@@ -271,7 +272,7 @@ Monitor active WebSocket connections and statistics.
 | `get_ws_connections` | List active WebSocket connections (path, duration, remote IP) |
 | `get_ws_stats` | WebSocket statistics (total connections, messages sent/received) |
 
-### CPU Profiler (CpuProfilerInspector) (v0.7.0)
+### CPU Profiler (CpuProfileInspector)
 
 Profile CPU usage and identify hot paths in managed code.
 
@@ -281,7 +282,7 @@ Profile CPU usage and identify hot paths in managed code.
 | `stop_cpu_profile` | Stop CPU profiling and return collected profile data |
 | `get_top_functions` | Get top CPU-consuming methods from the current profile |
 
-### Memory Leak Detector (MemoryLeakInspector) (v0.7.0)
+### Memory Leak Detector (MemoryLeakInspector)
 
 Detect memory leaks via GC heap snapshots and object graph analysis.
 
@@ -291,7 +292,7 @@ Detect memory leaks via GC heap snapshots and object graph analysis.
 | `compare_heap_snapshots` | Compare two heap snapshots to identify retained object growth |
 | `get_leak_candidates` | Identify objects likely to be memory leaks |
 
-### Deployment/Build Info (DeploymentInfoInspector) (v0.7.0)
+### Deployment/Build Info (DeploymentInspector)
 
 Inspect build metadata, deployment environment, and .NET runtime version.
 
@@ -301,7 +302,7 @@ Inspect build metadata, deployment environment, and .NET runtime version.
 | `get_deployment_info` | Deployment environment, container, and orchestration metadata |
 | `get_runtime_version` | .NET runtime version, framework, and feature flags |
 
-### Snapshot & Diff (SnapshotDiffInspector) (v0.7.0)
+### Snapshot & Diff (SnapshotInspector)
 
 Capture and compare runtime state snapshots to track changes over time.
 
