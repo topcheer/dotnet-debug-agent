@@ -23,6 +23,12 @@ public static class SnapshotInspector
     private const int MaxSnapshots = 30;
     private static int _snapshotCounter;
 
+    /// <summary>Stores snapshots with a controlled metric set (tests of compare_snapshots).</summary>
+    internal static void StoreSnapshots(params RuntimeSnapshot[] snapshots)
+    {
+        lock (_lock) _snapshots.AddRange(snapshots);
+    }
+
     [DebugTool("take_snapshot", "Collect metrics across ALL inspectors: thread pool, heap, GC, errors, HTTP, cache. Returns snapshot ID + summary.")]
     public static object TakeSnapshot()
     {
@@ -70,24 +76,30 @@ public static class SnapshotInspector
 
     [DebugTool("compare_snapshots", "Compare two snapshots by ID. Returns all changed values with delta and percentage.")]
     public static object CompareSnapshots(
-        [ToolParam("First (older) snapshot ID")] string snapshotId1,
-        [ToolParam("Second (newer) snapshot ID")] string snapshotId2)
+        [ToolParam("First (older) snapshot ID")] string snapshot1_id,
+        [ToolParam("Second (newer) snapshot ID")] string snapshot2_id)
     {
+        if (string.IsNullOrWhiteSpace(snapshot1_id) || string.IsNullOrWhiteSpace(snapshot2_id))
+            return new { error = "snapshot1_id and snapshot2_id are required: pass the IDs returned by take_snapshot" };
+
         try
         {
             RuntimeSnapshot? snap1, snap2;
             lock (_lock)
             {
-                snap1 = _snapshots.FirstOrDefault(s => s.Id == snapshotId1);
-                snap2 = _snapshots.FirstOrDefault(s => s.Id == snapshotId2);
+                snap1 = _snapshots.FirstOrDefault(s => s.Id == snapshot1_id);
+                snap2 = _snapshots.FirstOrDefault(s => s.Id == snapshot2_id);
             }
 
             if (snap1 == null)
-                return new { error = $"Snapshot '{snapshotId1}' not found" };
+                return new { error = $"Snapshot '{snapshot1_id}' not found" };
             if (snap2 == null)
-                return new { error = $"Snapshot '{snapshotId2}' not found" };
+                return new { error = $"Snapshot '{snapshot2_id}' not found" };
 
-            var changes = new List<object>();
+            // The sort key is kept next to the change: sorting the anonymous objects
+            // dynamically fails as soon as numeric and null deltas occur together
+            // ("Failed to compare two elements in the array").
+            var changes = new List<(double Magnitude, object Change)>();
             var unchangedCount = 0;
 
             var allKeys = snap1.Metrics.Keys
@@ -123,7 +135,7 @@ public static class SnapshotInspector
                         ? Math.Round(delta / d1.Value * 100, 1)
                         : delta != 0 ? (double?)null : 0;
 
-                    changes.Add(new
+                    changes.Add((Math.Abs(delta), new
                     {
                         metric = key,
                         before = FormatValue(val1),
@@ -131,14 +143,14 @@ public static class SnapshotInspector
                         delta = Math.Round(delta, 4),
                         change_pct = pct,
                         direction = delta > 0 ? "up" : "down",
-                    });
+                    }));
                 }
                 else
                 {
                     // Non-numeric or changed type
                     if (!Equals(val1?.ToString(), val2?.ToString()))
                     {
-                        changes.Add(new
+                        changes.Add((0, new
                         {
                             metric = key,
                             before = FormatValue(val1),
@@ -146,7 +158,7 @@ public static class SnapshotInspector
                             delta = (double?)null,
                             change_pct = (double?)null,
                             direction = "changed",
-                        });
+                        }));
                     }
                     else
                     {
@@ -162,7 +174,7 @@ public static class SnapshotInspector
                 time_between_seconds = Math.Round((snap2.Timestamp - snap1.Timestamp).TotalSeconds, 1),
                 changed_metrics = changes.Count,
                 unchanged_metrics = unchangedCount,
-                changes = changes.OrderByDescending(c => Math.Abs(((dynamic)c).delta ?? 0)).ToList(),
+                changes = changes.OrderByDescending(c => c.Magnitude).Select(c => c.Change).ToList(),
             };
         }
         catch (Exception ex)

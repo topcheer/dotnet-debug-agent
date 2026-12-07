@@ -157,10 +157,16 @@ public static class EndpointTestingInspector
         return null;
     }
 
+    private const string TestsRequired = "tests is required: pass a JSON array of tests, "
+        + "e.g. [{\"method\":\"GET\",\"path\":\"/api/orders\",\"expected_status\":200}]";
+
     [DebugTool("batch_test_endpoints", "Run multiple endpoint tests with expected_status assertions. Pass tests as a JSON array.")]
     public static async Task<object> BatchTestEndpoints(
         [ToolParam("JSON array of tests: [{\"method\":\"GET\",\"path\":\"/api/orders\",\"expected_status\":200}]")] string tests)
     {
+        if (string.IsNullOrWhiteSpace(tests))
+            return new { error = TestsRequired };
+
         var testList = new List<object>();
         try
         {
@@ -171,6 +177,12 @@ public static class EndpointTestingInspector
             foreach (var t in parsed)
             {
                 int i = testList.Count;
+                if (t.ValueKind != JsonValueKind.Object)
+                {
+                    testList.Add(new { index = i, error = "each test must be an object with at least a \"path\"", passed = false });
+                    continue;
+                }
+
                 var method = t.TryGetProperty("method", out var m) ? m.GetString() ?? "GET" : "GET";
                 var path = t.TryGetProperty("path", out var p) ? p.GetString() ?? "/" : "/";
                 method = string.IsNullOrEmpty(method) ? "GET" : method.Trim().ToUpperInvariant();
@@ -184,7 +196,15 @@ public static class EndpointTestingInspector
                     continue;
                 }
 
-                var expectedStatus = t.TryGetProperty("expected_status", out var es) ? es.GetInt32() : 200;
+                // expected_status is optional and accepts a number or a numeric string; anything
+                // else falls back to 200 instead of failing the whole batch.
+                var expectedStatus = 200;
+                if (t.TryGetProperty("expected_status", out var es)
+                    && !(es.TryGetInt32(out expectedStatus)
+                        || (es.ValueKind == JsonValueKind.String && int.TryParse(es.GetString(), out expectedStatus))))
+                {
+                    expectedStatus = 200;
+                }
                 var headers = t.TryGetProperty("headers", out var h) ? h.GetRawText() : "";
                 var body = t.TryGetProperty("body", out var b) ? b.GetRawText() : "";
 

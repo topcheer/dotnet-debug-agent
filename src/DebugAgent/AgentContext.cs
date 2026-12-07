@@ -20,4 +20,14 @@ public static class AgentContext
         App = app;
         Services = app.Services;
     }
+
+    /// <summary>
+    /// Drops the host references so tests can exercise the inspectors' dependency-missing
+    /// branches in a process where another test has already mapped a host.
+    /// </summary>
+    internal static void ResetForTests()
+    {
+        App = null;
+        Services = null;
+    }
 }

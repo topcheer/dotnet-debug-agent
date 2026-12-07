@@ -86,22 +86,25 @@ public static class MemoryLeakInspector
 
     [DebugTool("compare_heap_snapshots", "Compare two heap snapshots by ID. Returns per-type count_delta, size_delta, growth_percentage.")]
     public static object CompareHeapSnapshots(
-        [ToolParam("First (older) snapshot ID")] string snapshotId1,
-        [ToolParam("Second (newer) snapshot ID")] string snapshotId2)
+        [ToolParam("First (older) snapshot ID")] string snapshot1_id,
+        [ToolParam("Second (newer) snapshot ID")] string snapshot2_id)
     {
+        if (string.IsNullOrWhiteSpace(snapshot1_id) || string.IsNullOrWhiteSpace(snapshot2_id))
+            return new { error = "snapshot1_id and snapshot2_id are required: pass the IDs returned by take_heap_snapshot" };
+
         try
         {
             HeapSnapshot? snap1, snap2;
             lock (_lock)
             {
-                snap1 = _snapshots.FirstOrDefault(s => s.Id == snapshotId1);
-                snap2 = _snapshots.FirstOrDefault(s => s.Id == snapshotId2);
+                snap1 = _snapshots.FirstOrDefault(s => s.Id == snapshot1_id);
+                snap2 = _snapshots.FirstOrDefault(s => s.Id == snapshot2_id);
             }
 
             if (snap1 == null)
-                return new { error = $"Snapshot '{snapshotId1}' not found. Use take_heap_snapshot first." };
+                return new { error = $"Snapshot '{snapshot1_id}' not found. Use take_heap_snapshot first." };
             if (snap2 == null)
-                return new { error = $"Snapshot '{snapshotId2}' not found. Use take_heap_snapshot first." };
+                return new { error = $"Snapshot '{snapshot2_id}' not found. Use take_heap_snapshot first." };
 
             var allTypeNames = snap1.TypeStats.Keys
                 .Union(snap2.TypeStats.Keys)

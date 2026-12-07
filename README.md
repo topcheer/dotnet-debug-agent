@@ -3,8 +3,8 @@
 An AI-powered runtime debugging agent that embeds directly into your ASP.NET Core application. Add one package reference, configure an LLM key, and chat with your live app at `/agent` to inspect DI services, configuration, health checks, logs, EF Core, cache, endpoints, memory, GC, and much more.
 
 [![NuGet](https://img.shields.io/nuget/v/DebugAgent.svg)](https://www.nuget.org/packages/DebugAgent/)
-![Tools](https://img.shields.io/badge/tools-76-blue)
-![Inspectors](https://img.shields.io/badge/inspectors-25-green)
+![Tools](https://img.shields.io/badge/tools-78-blue)
+![Inspectors](https://img.shields.io/badge/inspectors-26-green)
 ![.NET](https://img.shields.io/badge/.NET-8.0%2B-512BD4)
 ![NuGet](https://img.shields.io/badge/NuGet-DebugAgent-004880)
 
@@ -70,7 +70,7 @@ dotnet run
 # Open http://localhost:5000/agent
 ```
 
-## Inspectors & Tools (76 tools across 25 inspectors)
+## Inspectors & Tools (78 tools across 26 inspectors)
 
 ### DI Container (ServiceCollectionInspector)
 
@@ -350,6 +350,24 @@ Capture and compare runtime state snapshots to track changes over time.
 | `take_snapshot` | Capture a runtime state snapshot |
 | `compare_snapshots` | Compare two snapshots to identify state changes |
 | `list_snapshots` | List all saved snapshots with timestamps |
+
+### Network Config Inspector (NetworkConfigInspector)
+
+Answers "what are the effective defaults of the runtime's default outbound HTTP client, and can a
+hung downstream hang this process?" plus DNS resolver information. Read-only: nothing opens a
+connection, and named/typed clients (`IHttpClientFactory`) are never inspected.
+
+| Tool | Description |
+|------|-------------|
+| `get_http_client_config` | Defaults of `new HttpClient()` / `SocketsHttpHandler`: connect and overall timeouts, connection pool limits, proxy mode, redirects and TLS minimum version, with warnings for missing timeouts |
+| `get_dns_info` | Nameservers, search domains and options from `resolv.conf`, plus a lookup-only resolution of a hostname (default `localhost`) with timing |
+
+`get_http_client_config` reports `null` for the timeouts .NET does not have (no separate TLS
+handshake, response-header, read or write timeout): only `HttpClient.Timeout` (100 s) bounds a
+call, and `SocketsHttpHandler.ConnectTimeout` is infinite by default, so the tool emits the
+matching warnings. `get_dns_info` parses `/etc/resolv.conf` on Linux/macOS (`DEBUG_AGENT_RESOLV_CONF`
+points it at another file); on Windows the resolver is configured per network adapter and the
+resolver keys are reported as `null`.
 
 ## Configuration
 

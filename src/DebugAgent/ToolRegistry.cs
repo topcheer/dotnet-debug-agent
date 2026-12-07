@@ -121,6 +121,17 @@ public class ToolRegistry
             return new { error = $"Unknown tool: {name}" };
         if (tool.Mutating && !GlobalRegistry.MutatingToolsAllowed)
             return new { error = name + " is " + GlobalRegistry.ErrMutatingDisabled };
+
+        // A required argument the model omitted never reaches the tool: the body would get
+        // null (or 0/false) and either crash or echo a framework message such as
+        // "Value cannot be null. (Parameter 'key')" instead of saying what is missing.
+        var missing = tool.Params
+            .Where(p => p.Value.Required && IsOmitted(args, p.Key))
+            .Select(p => p.Key)
+            .ToList();
+        if (missing.Count > 0)
+            return new { error = RequiredError(missing) };
+
         try
         {
             var result = tool.Func(args);
@@ -140,6 +151,19 @@ public class ToolRegistry
             return new { error = Unwrap(e).Message };
         }
     }
+
+    private static bool IsOmitted(Dictionary<string, object> args, string key) =>
+        !args.TryGetValue(key, out var value)
+        || value == null
+        || value is JsonElement { ValueKind: JsonValueKind.Null };
+
+    // "key is required" / "snapshot1_id and snapshot2_id are required"
+    private static string RequiredError(List<string> names) => names.Count switch
+    {
+        1 => $"{names[0]} is required",
+        2 => $"{names[0]} and {names[1]} are required",
+        _ => $"{string.Join(", ", names.GetRange(0, names.Count - 1))} and {names[^1]} are required",
+    };
 
     // A thrown tool surfaces as TargetInvocationException (reflection) or, for a
     // faulted async tool, AggregateException — report the real cause.
@@ -183,7 +207,9 @@ public class ToolRegistry
                         {
                             Type = MapTypeToSchema(p.ParameterType),
                             Description = pAttr?.Description ?? "",
-                            Required = pAttr?.Required ?? !p.HasDefaultValue,
+
+                            // A parameter with a C# default is never required, whatever the attribute says.
+                            Required = (pAttr?.Required ?? true) && !p.HasDefaultValue,
                         };
                     }
 

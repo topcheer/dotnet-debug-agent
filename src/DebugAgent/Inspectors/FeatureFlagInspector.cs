@@ -125,6 +125,9 @@ public static class FeatureFlagInspector
     [DebugTool("evaluate_flag", "Evaluate a specific feature flag by name")]
     public static object EvaluateFlag([ToolParam("Name of the feature flag to evaluate")] string flag_name)
     {
+        if (string.IsNullOrWhiteSpace(flag_name))
+            return new { error = "flag key is required: pass the name of the feature flag to evaluate" };
+
         // First check our registry
         var flag = FeatureFlagRegistry.Get(flag_name);
         if (flag != null)
