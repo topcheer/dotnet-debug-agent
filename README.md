@@ -52,7 +52,7 @@ dotnet add <your-web-project> package DebugAgent
 The package is published on NuGet ([DebugAgent](https://www.nuget.org/packages/DebugAgent));
 to pin it in the project file:
 ```xml
-<PackageReference Include="DebugAgent" Version="0.7.1" />
+<PackageReference Include="DebugAgent" Version="0.7.2" />
 ```
 
 ### 2. Register and map the agent
@@ -461,6 +461,11 @@ available by default. After upgrading they are hidden from the model and refused
 with a `disabled` error; calls with `POST`/`PUT`/`PATCH`/`DELETE` through the
 endpoint-testing tools are refused in the same way. Set
 `DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true` to restore the previous behaviour.
+
+> **Upgrade note (0.7.2):** `builder.Services.AddDebugAgent()` now reads the LLM
+settings from environment variables (`LLM_API_KEY` / `OPENAI_API_KEY`, `LLM_BASE_URL`,
+`LLM_MODEL`, or the `DEBUG_AGENT__LLM__*` form). If such variables are present in your
+environment they now apply; an `AgentConfig` you pass yourself is never overridden.
 
 ### Security in production
 
