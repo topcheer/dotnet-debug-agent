@@ -20,16 +20,39 @@ An AI-powered runtime debugging agent that embeds directly into your ASP.NET Cor
 
 > Multi-targets `net8.0;net9.0;net10.0`. Uses C# 12 features (primary constructors, raw string literals). `RollForward: LatestMajor` ensures compatibility with future versions.
 
+## Add it with an AI coding agent
+
+Paste the prompt below into your coding agent (Claude Code, Codex, Cursor, ggcode, Copilot, ...).
+It is self-contained: the agent detects your framework, mounts the debug agent, keeps secrets in the
+environment, verifies the build and reports back.
+
+```text
+Integrate the .NET debug agent (NuGet package DebugAgent) into this repository. Full docs: https://github.com/topcheer/dotnet-debug-agent#quick-start
+
+Steps:
+1. Find the web project (Program.cs, ASP.NET Core, minimal APIs or controllers).
+2. Add the latest release: dotnet add <project> package DebugAgent
+3. Register and map the agent: builder.Services.AddDebugAgent(); and after builder.Build(): app.MapDebugAgent(); (the UI is served at /agent).
+4. Recommended: wrap request handling with using var scope = HttpRequestTracker.BeginRequest(method, path, clientIp) and call scope.Complete(status) when the response finishes so in-flight and slow requests are visible.
+5. Document the configuration without values: LLM_API_KEY (or DEBUG_AGENT__LLM__API_KEY, DEBUG_AGENT__LLM__BASE_URL, DEBUG_AGENT__LLM__MODEL) and DEBUG_AGENT_API_KEY for reachable environments. If the project already sets DEBUG_AGENT__LLM__ keys in appsettings, keep them and only add what is missing.
+Constraints:
+- Configuration comes from environment variables only. Never hard-code keys and never commit secrets.
+- Do not change application behaviour, existing routes or middleware order beyond mounting the agent.
+- The agent has no authentication by default; that is only acceptable on localhost. Document DEBUG_AGENT_API_KEY (required on the UI and every /agent/api/* route) and DEBUG_AGENT_ENABLED=false for any reachable environment and do not weaken either.
+- Leave DEBUG_AGENT_ALLOW_MUTATING_TOOLS off: troubleshooting stays read-only unless I opt in.
+Finish by running the project's build and tests, then report: the files you changed, the environment variables I must set (names only), and the chat UI URL.
+```
+
 ## Quick Start
 
 ### 1. Add the agent to your project
-
+```bash
+dotnet add <your-web-project> package DebugAgent
+```
+The package is published on NuGet ([DebugAgent](https://www.nuget.org/packages/DebugAgent));
+to pin it in the project file:
 ```xml
-<Project Sdk="Microsoft.NET.Sdk.Web">
-  <ItemGroup>
-    <ProjectReference Include="path/to/DebugAgent.csproj" />
-  </ItemGroup>
-</Project>
+<PackageReference Include="DebugAgent" Version="0.7.0" />
 ```
 
 ### 2. Register and map the agent
