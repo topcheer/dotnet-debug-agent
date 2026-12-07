@@ -50,7 +50,16 @@ public class AgentConfig
 
     public LLMConfig LLM { get; set; } = new();
 
-    public static AgentConfig FromEnvironment() => new AgentConfig().ApplyEnvironment();
+    public static AgentConfig FromEnvironment()
+    {
+        var cfg = new AgentConfig().ApplyEnvironment();
+        // The parameterless AddDebugAgent() has no IConfiguration to bind, so the LLM
+        // settings come from the environment as well: LLM_API_KEY / LLM_BASE_URL /
+        // LLM_MODEL, or the README form DEBUG_AGENT__LLM__API_KEY. Without this the
+        // documented one-line setup always called the default endpoint with no key.
+        cfg.LLM.ApplyEnvironmentOverrides();
+        return cfg;
+    }
 
     /// <summary>
     /// Overrides every agent-level setting from the environment. Agent options are read from
@@ -158,8 +167,16 @@ public class LLMConfig
         if (!string.IsNullOrEmpty(baseUrl)) BaseUrl = baseUrl;
     }
 
+    // Accepts the README form DEBUG_AGENT__LLM__API_KEY ("__" as section separator),
+    // the legacy DEBUG_AGENT__LLM_API_KEY and the bare LLM_API_KEY, in that order.
     private static string Env(string key, string def) =>
+        Environment.GetEnvironmentVariable(NestedEnvName(key)) ??
         Environment.GetEnvironmentVariable($"DEBUG_AGENT__{key}") ??
         Environment.GetEnvironmentVariable(key) ??
         (key == "LLM_API_KEY" ? Environment.GetEnvironmentVariable("OPENAI_API_KEY") : null) ?? def;
+
+    private static string NestedEnvName(string key) =>
+        key.StartsWith("LLM_", StringComparison.Ordinal)
+            ? $"DEBUG_AGENT__LLM__{key.Substring("LLM_".Length)}"
+            : $"DEBUG_AGENT__{key}";
 }

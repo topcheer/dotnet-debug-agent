@@ -90,8 +90,16 @@ export DEBUG_AGENT__LLM__MODEL="gpt-4o"
 
 ```bash
 dotnet run
-# Open http://localhost:5000/agent
+# Open the URL printed in the console ("Now listening on: ...") followed by /agent.
+# The port comes from Properties/launchSettings.json, for example http://localhost:5007/agent.
+# To pin the port instead:
+dotnet run --urls http://localhost:5000    # then open http://localhost:5000/agent
 ```
+
+The LLM settings from step 3 are read from environment variables by the one-line
+`AddDebugAgent()` registration. To bind them from `appsettings.json` instead (section
+`DebugAgent:Llm`), register with the configuration: `builder.Services.AddDebugAgent(builder.Configuration)` -
+environment variables still override the file values.
 
 ## Inspectors & Tools (78 tools across 26 inspectors)
 
