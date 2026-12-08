@@ -16,6 +16,24 @@ public static class HttpRequestTracker
     private static readonly ConcurrentDictionary<long, ActiveRequest> _active = new();
     private static long _activeSeq;
 
+    // Cumulative counters behind the flight recorder's request rates and latency: they never
+    // wrap with the ring buffer, so a rate does not depend on its capacity. Lock-free (long
+    // counters; the duration is accumulated in microseconds so Interlocked.Add applies).
+    private static long _totalCount;
+    private static long _totalDurationUs;
+    private static long _total5xx;
+    private static long _total4xx;
+
+    /// <summary>Cumulative requests, their total duration (ms) and the 4xx / 5xx counts since start.</summary>
+    internal static (long Count, double DurationMs, long Status5xx, long Status4xx) Totals =>
+        (Interlocked.Read(ref _totalCount),
+         Interlocked.Read(ref _totalDurationUs) / 1000.0,
+         Interlocked.Read(ref _total5xx),
+         Interlocked.Read(ref _total4xx));
+
+    /// <summary>HTTP requests in flight right now (between BeginRequest and Complete).</summary>
+    internal static int ActiveCount => _active.Count;
+
     /// <summary>Clock behind in-flight ages and durations; swapped by tests.</summary>
     internal static Func<DateTimeOffset> UtcNow = () => DateTimeOffset.UtcNow;
 
@@ -24,6 +42,11 @@ public static class HttpRequestTracker
         _buffer.Enqueue(new RequestRecord(UtcNow(), method, path, status, durationMs, client));
         while (_buffer.Count > MaxSize)
             _buffer.TryDequeue(out _);
+
+        Interlocked.Increment(ref _totalCount);
+        Interlocked.Add(ref _totalDurationUs, (long)Math.Round(Math.Max(0, durationMs) * 1000));
+        if (status >= 500) Interlocked.Increment(ref _total5xx);
+        else if (status >= 400) Interlocked.Increment(ref _total4xx);
     }
 
     /// <summary>
@@ -58,6 +81,10 @@ public static class HttpRequestTracker
     {
         _buffer.Clear();
         _active.Clear();
+        Interlocked.Exchange(ref _totalCount, 0);
+        Interlocked.Exchange(ref _totalDurationUs, 0);
+        Interlocked.Exchange(ref _total5xx, 0);
+        Interlocked.Exchange(ref _total4xx, 0);
         UtcNow = () => DateTimeOffset.UtcNow;
     }
 

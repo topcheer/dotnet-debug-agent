@@ -86,5 +86,8 @@ internal sealed class AgentApp(WebApplication app, HttpClient client) : IAsyncDi
 {
     public HttpClient Client { get; } = client;
 
+    /// <summary>The host, for tests that drive its lifecycle (StopAsync) explicitly.</summary>
+    internal WebApplication App => app;
+
     public ValueTask DisposeAsync() => app.DisposeAsync();
 }

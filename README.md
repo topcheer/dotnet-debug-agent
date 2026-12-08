@@ -3,8 +3,8 @@
 An AI-powered runtime debugging agent that embeds directly into your ASP.NET Core application. Add one package reference, configure an LLM key, and chat with your live app at `/agent` to inspect DI services, configuration, health checks, logs, EF Core, cache, endpoints, memory, GC, and much more.
 
 [![NuGet](https://img.shields.io/nuget/v/DebugAgent.svg)](https://www.nuget.org/packages/DebugAgent/)
-![Tools](https://img.shields.io/badge/tools-78-blue)
-![Inspectors](https://img.shields.io/badge/inspectors-26-green)
+![Tools](https://img.shields.io/badge/tools-80-blue)
+![Inspectors](https://img.shields.io/badge/inspectors-27-green)
 ![.NET](https://img.shields.io/badge/.NET-8.0%2B-512BD4)
 ![NuGet](https://img.shields.io/badge/NuGet-DebugAgent-004880)
 
@@ -101,7 +101,10 @@ The LLM settings from step 3 are read from environment variables by the one-line
 `DebugAgent:Llm`), register with the configuration: `builder.Services.AddDebugAgent(builder.Configuration)` -
 environment variables still override the file values.
 
-## Inspectors & Tools (78 tools across 26 inspectors)
+## Inspectors & Tools (80 tools across 27 inspectors)
+
+**77 read-only tools** are offered to the model; the 3 mutating ones (`trigger_gc`, `set_log_level`,
+`clear_cache`) are hidden and refused until `DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true`.
 
 ### DI Container (ServiceCollectionInspector)
 
@@ -289,6 +292,62 @@ Inspect system-level metrics, custom counters, and event counters.
 | `get_custom_counters` | List all custom performance counters registered in the app |
 | `get_event_counters` | Get EventCounters data (runtime and custom event sources) |
 
+### Metric History (MetricHistoryInspector)
+
+The flight recorder. A sampler takes one sample of a fixed set of process metrics every
+`DEBUG_AGENT_METRICS_INTERVAL_SECONDS` seconds (default 10) from the moment the agent is mounted,
+keeps the last **720 samples** (2 h at the default; `retention_minutes = interval * 12`) and
+serves them read-only, so the model can answer "is it growing", "when did it start" and
+"is it getting worse" instead of only "how is it right now". The request and error rates come
+from cumulative counters in `HttpRequestTracker` / `ErrorTracker`, so they never depend on the
+ring buffers' capacity. Both tools are read-only and observation never changes how the host
+fails: a collector that throws has its sample dropped and the loop continues.
+
+| Tool | Description |
+|------|-------------|
+| `get_metric_trends` | Trends of every sampled metric over a window (`last_minutes`, default 10, capped at the retention): current, min, max, average, change percent and trend (rising/falling at 10%, flat), most changed first; metrics the runtime cannot measure are listed in `unavailable_metrics` |
+| `get_metric_history` | Time series of one metric: points oldest first (`[ts_unix_ms, value]`, averaged into `max_points` buckets, default 60, max 300) plus a summary with the same trend |
+
+Metrics sampled on .NET (names, kinds, units and meanings are shared verbatim with the other
+debug-agent ports; `gauge` values are measured at the sample, `per_interval` values describe the
+interval that ended at the sample):
+
+| Metric | Kind | Unit | Source and meaning |
+|--------|------|------|-------------------|
+| rss_bytes | gauge | bytes | `Process.WorkingSet64`: resident set size |
+| heap_used_bytes | gauge | bytes | `GC.GetTotalMemory(false)`: bytes allocated on the managed heap |
+| cpu_percent | per_interval | percent_of_one_core | `Process.TotalProcessorTime` delta; 100 = one full core, can exceed 100; like every `per_interval` metric it has no value for the first sample (no predecessor) |
+| thread_count | gauge | count | `Process.Threads.Count`: OS threads |
+| open_fds | gauge | count | entries in `/proc/self/fd`; **null on macOS and Windows**, which have no cheap source (`handle_count` is the equivalent on Windows, and the same number on Linux) |
+| active_requests | gauge | count | requests in flight between `HttpRequestTracker.BeginRequest` and `Complete` (0 when nothing is wrapped) |
+| request_rate | per_interval | per_second | requests recorded by the tracker per second |
+| request_latency_ms | per_interval | ms | average duration of the requests completed in the interval; `null` when none completed |
+| response_5xx_rate | per_interval | per_second | 5xx responses recorded by the tracker per second |
+| response_4xx_rate | per_interval | per_second | 4xx responses recorded by the tracker per second |
+| error_rate | per_interval | per_second | exceptions captured by `ErrorTracker.RecordError` per second (not 5xx) |
+| gc_pause_ms | per_interval | ms | total GC pause time; approximate, see below |
+| gc_count | gauge | count | sum of `GC.CollectionCount(gen)` since the agent was mounted |
+| threadpool_queue_length | gauge | count | `ThreadPool.PendingWorkItemCount` (.NET-specific) |
+| handle_count | gauge | count | `Process.HandleCount` (.NET-specific): Windows handles, Linux file descriptors; **null on macOS**, where the runtime reports no count |
+
+`gc_pause_ms` is approximate: no supported runtime exposes a cumulative pause counter, so the
+runtime's cumulative pause percentage (`GCMemoryInfo.PauseTimePercentage`, updated when a GC
+completes) is converted to milliseconds with the process uptime each time a GC completes. An
+interval without a GC reports `0`.
+
+**Trend rule** (identical in every port): take the non-null values of the window in order,
+`k = n / 3` (integer division), compare the mean of the first `k` values with the mean of the last
+`k` values (with `k == 0`, the first and the last value). Both zero -> `flat`, change `0`. First
+mean zero -> `rising` with `change_percent: null` and the note "was zero at the start of the
+window". Otherwise `change_percent = (lastMean - firstMean) / abs(firstMean) * 100` (4 decimals):
+`>= 10` -> `rising`, `<= -10` -> `falling`, else `flat`; no value -> `unknown`.
+
+Both tools add a `note` when one of these applies:
+
+- fewer than three samples in the window: `only N sample(s) in the window: trends become meaningful after a few minutes`
+- the oldest retained sample is younger than 120 s: `history covers only N s since the agent was mounted: start-up effects can dominate trends`
+- `get_metric_history` only, no value in the window: `no value in the window: <description>`
+
 ### File Handles (FileHandleInspector)
 
 Monitor open file handles and handle limits.
@@ -414,6 +473,7 @@ resolver keys are reported as `null`.
     "MaxHistoryMessages": 100,
     "MaxBodyBytes": 1048576,
     "RateLimitPerMinute": 60,
+    "MetricsIntervalSeconds": 10,
     "AllowMutatingTools": false,
     "Llm": {
       "Provider": "openai",
@@ -440,6 +500,7 @@ Every setting can also be set with an environment variable, which always overrid
 | `DEBUG_AGENT__MAX_BODY_BYTES` / `DEBUG_AGENT_MAX_BODY_BYTES` | `1048576` | Request body limit for POST endpoints (413 beyond); `0` = unlimited |
 | `DEBUG_AGENT__RATE_LIMIT` / `DEBUG_AGENT_RATE_LIMIT` | `60` | `POST /agent/api/chat` requests per client IP per minute (429 beyond); `0` = unlimited |
 | `DEBUG_AGENT__ALLOW_MUTATING_TOOLS` / `DEBUG_AGENT_ALLOW_MUTATING_TOOLS` | `false` | Opt in to tools with side effects: `trigger_gc`, `set_log_level`, `clear_cache`, and non-GET/HEAD/OPTIONS requests through `test_endpoint` / `batch_test_endpoints` |
+| `DEBUG_AGENT__METRICS_INTERVAL_SECONDS` / `DEBUG_AGENT_METRICS_INTERVAL_SECONDS` | `10` | Seconds between flight-recorder samples (`get_metric_trends` / `get_metric_history`); `0` disables sampling and both tools then answer with an error; any other value outside 1..3600 falls back to `10`. The last 720 samples are kept regardless |
 | `LLM_BASE_URL` | `https://open.bigmodel.cn/api/coding/paas/v4` | LLM endpoint |
 | `LLM_API_KEY` (or `OPENAI_API_KEY`) | (required) | LLM provider key |
 | `LLM_MODEL` | `glm-5.2` | Model name |
@@ -538,8 +599,10 @@ DebugAgent/
 ├── ToolRegistry.cs          # [DebugTool] auto-discovery + schema gen
 ├── ChatPage.cs              # Embedded chat UI (single HTML page)
 ├── LogCapture.cs            # In-memory log ring buffer (500 entries)
+├── MetricHistory.cs         # Flight recorder: metric sampler, 720-sample ring buffer, hosted service
 ├── Middleware.cs            # AddDebugAgent() + MapDebugAgent() extensions
 └── Inspectors/
+    ├── MetricHistoryInspector.cs     # Metric trends and history (get_metric_trends / get_metric_history)
     ├── RuntimeInspector.cs          # Memory, GC, thread pool
     ├── HttpInspector.cs             # HTTP request tracking
     ├── ServiceCollectionInspector.cs # DI container
@@ -565,7 +628,7 @@ DebugAgent/
 
 ## How It Works
 
-1. **AddDebugAgent()** captures the DI service collection snapshot and registers `DebugEngine`, `InMemoryLoggerProvider`, and `AgentConfig`
+1. **AddDebugAgent()** captures the DI service collection snapshot and registers `DebugEngine`, `InMemoryLoggerProvider`, `AgentConfig` and the flight-recorder sampler (`MetricSamplerService`, an `IHostedService` that samples from host start and stops on host shutdown)
 
 2. **MapDebugAgent()** initializes `AgentContext` with the `WebApplication` and maps two endpoints:
    - `GET /agent` — Chat UI

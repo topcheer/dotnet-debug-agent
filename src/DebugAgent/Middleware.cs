@@ -20,6 +20,8 @@ public static class DebugAgentExtensions
         services.AddSingleton(cfg);
         services.AddSingleton<DebugEngine>();
         services.AddSingleton<InMemoryLoggerProvider>();
+        // Flight recorder: samples process metrics from host start and stops on shutdown.
+        services.AddHostedService<MetricSamplerService>();
         ServiceDescriptorCache.Capture(services);
         return services;
     }
@@ -43,6 +45,7 @@ public static class DebugAgentExtensions
             MaxHistoryMessages = IntSetting("MaxHistoryMessages", 100),
             MaxBodyBytes = IntSetting("MaxBodyBytes", 1 << 20),
             RateLimitPerMinute = IntSetting("RateLimitPerMinute", 60),
+            MetricsIntervalSeconds = MetricHistory.NormalizeInterval(IntSetting("MetricsIntervalSeconds", MetricHistory.DefaultInterval)),
             AllowMutatingTools = AgentConfig.TryParseBool(section["AllowMutatingTools"], out var allowMutating) && allowMutating,
             LLM = new LLMConfig
             {

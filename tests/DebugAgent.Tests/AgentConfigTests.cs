@@ -27,6 +27,7 @@ public class AgentConfigTests
         Assert.Equal(100, cfg.MaxHistoryMessages);
         Assert.Equal(1 << 20, cfg.MaxBodyBytes);
         Assert.Equal(60, cfg.RateLimitPerMinute);
+        Assert.Equal(MetricHistory.DefaultInterval, cfg.MetricsIntervalSeconds);
     }
 
     [Fact]
@@ -57,6 +58,7 @@ public class AgentConfigTests
             ["DebugAgent:MaxHistoryMessages"] = "12",
             ["DebugAgent:MaxBodyBytes"] = "2048",
             ["DebugAgent:RateLimitPerMinute"] = "3",
+            ["DebugAgent:MetricsIntervalSeconds"] = "0",
         }).Build();
 
         var services = new ServiceCollection();
@@ -74,6 +76,7 @@ public class AgentConfigTests
         Assert.Equal(12, cfg.MaxHistoryMessages);
         Assert.Equal(2048, cfg.MaxBodyBytes);
         Assert.Equal(3, cfg.RateLimitPerMinute);
+        Assert.Equal(0, cfg.MetricsIntervalSeconds); // 0 is kept: it disables the flight recorder
 
         // The engine sees the same limits.
         var engine = provider.GetRequiredService<DebugEngine>();
@@ -271,6 +274,22 @@ public class AgentConfigTests
         {
             foreach (var scope in scopes) scope.Dispose();
         }
+    }
+
+    [Theory]
+    [InlineData("DEBUG_AGENT_METRICS_INTERVAL_SECONDS", "0", 0)]
+    [InlineData("DEBUG_AGENT__METRICS_INTERVAL_SECONDS", "5", 5)]
+    [InlineData("DEBUG_AGENT_METRICS_INTERVAL_SECONDS", "3600", 3600)]
+    [InlineData("DEBUG_AGENT_METRICS_INTERVAL_SECONDS", "3601", 10)] // outside 1..3600: the default
+    [InlineData("DEBUG_AGENT_METRICS_INTERVAL_SECONDS", "-3", 10)]
+    [InlineData("DEBUG_AGENT_METRICS_INTERVAL_SECONDS", "abc", 10)]
+    [InlineData("DEBUG_AGENT_METRICS_INTERVAL_SECONDS", "", 10)]
+    public void MetricsIntervalIsReadFromTheEnvironment(string variable, string value, int expected)
+    {
+        using var _ = new EnvironmentScope("DEBUG_AGENT__METRICS_INTERVAL_SECONDS", null);
+        using var __ = new EnvironmentScope(variable, value);
+
+        Assert.Equal(expected, AgentConfig.FromEnvironment().MetricsIntervalSeconds);
     }
 
     [Fact]

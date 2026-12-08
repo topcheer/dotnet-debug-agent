@@ -48,6 +48,13 @@ public class AgentConfig
     /// </summary>
     public bool AllowMutatingTools { get; set; }
 
+    /// <summary>
+    /// Seconds between flight-recorder samples (DEBUG_AGENT_METRICS_INTERVAL_SECONDS). Default 10;
+    /// 0 disables sampling and both metric tools then answer with an error naming the variable;
+    /// any other value outside 1..3600 falls back to the default. The last 720 samples are kept.
+    /// </summary>
+    public int MetricsIntervalSeconds { get; set; } = MetricHistory.DefaultInterval;
+
     public LLMConfig LLM { get; set; } = new();
 
     public static AgentConfig FromEnvironment()
@@ -77,6 +84,7 @@ public class AgentConfig
         MaxBodyBytes = EnvInt("MAX_BODY_BYTES", MaxBodyBytes);
         RateLimitPerMinute = EnvInt("RATE_LIMIT", RateLimitPerMinute);
         AllowMutatingTools = EnvBool("ALLOW_MUTATING_TOOLS", AllowMutatingTools, legacyPlainName: false);
+        MetricsIntervalSeconds = MetricHistory.NormalizeInterval(EnvInt("METRICS_INTERVAL_SECONDS", MetricsIntervalSeconds));
         return this;
     }
 

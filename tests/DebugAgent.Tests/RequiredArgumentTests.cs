@@ -35,6 +35,7 @@ public class RequiredArgumentTests
     [InlineData("get_background_service_detail", "typeName is required")]
     [InlineData("search_logs", "keyword is required")]
     [InlineData("test_endpoint", "path is required")]
+    [InlineData("get_metric_history", "metric is required")]
     public void OmittedRequiredArgumentIsNamedInTheError(string tool, string expected)
     {
         Assert.Equal(expected, Error(NewRegistry(), tool));
