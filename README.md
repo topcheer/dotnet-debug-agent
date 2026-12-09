@@ -34,12 +34,13 @@ Steps:
 2. Add the latest release: dotnet add <project> package DebugAgent
 3. Register and map the agent: builder.Services.AddDebugAgent(); and after builder.Build(): app.MapDebugAgent(); (the UI is served at /agent).
 4. Recommended: wrap request handling with using var scope = HttpRequestTracker.BeginRequest(method, path, clientIp) and call scope.Complete(status) when the response finishes so in-flight and slow requests are visible.
-5. Document the configuration without values: LLM_API_KEY (or DEBUG_AGENT__LLM__API_KEY, DEBUG_AGENT__LLM__BASE_URL, DEBUG_AGENT__LLM__MODEL) and DEBUG_AGENT_API_KEY for reachable environments. If the project already sets DEBUG_AGENT__LLM__ keys in appsettings, keep them and only add what is missing.
+5. Document the configuration without values: LLM_API_KEY (or DEBUG_AGENT__LLM__API_KEY, DEBUG_AGENT__LLM__BASE_URL, DEBUG_AGENT__LLM__MODEL) and DEBUG_AGENT_API_KEY for reachable environments, plus DEBUG_AGENT__RUNTIME_TOGGLE (or DEBUG_AGENT_RUNTIME_TOGGLE) and DEBUG_AGENT_ENABLED_FILE (optional, the runtime on/off switch - only if I ask for it). If the project already sets DEBUG_AGENT__LLM__ keys in appsettings, keep them and only add what is missing.
 Constraints:
 - Configuration comes from environment variables only. Never hard-code keys and never commit secrets.
 - Do not change application behaviour, existing routes or middleware order beyond mounting the agent.
 - The agent has no authentication by default; that is only acceptable on localhost. Document DEBUG_AGENT_API_KEY (required on the UI and every /agent/api/* route) and DEBUG_AGENT_ENABLED=false for any reachable environment and do not weaken either.
 - Leave DEBUG_AGENT_ALLOW_MUTATING_TOOLS off: troubleshooting stays read-only unless I opt in.
+- Leave the runtime switch alone unless I ask for it: DEBUG_AGENT__RUNTIME_TOGGLE opts into the switch (DebugAgents.RuntimeSwitch.Enabled = false from the application, or a switch file at DEBUG_AGENT_ENABLED_FILE). The switch has no HTTP endpoint - do not add one.
 Finish by running the project's build and tests, then report: the files you changed, the environment variables I must set (names only), and the chat UI URL.
 ```
 
