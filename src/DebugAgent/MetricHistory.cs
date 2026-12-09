@@ -169,6 +169,10 @@ public static class MetricHistory
     /// <summary>Takes one sample. A collector that throws has its sample dropped: the recorder must never change how the host application fails.</summary>
     public static void SampleNow()
     {
+        // The runtime switch pauses the recorder: no sample while the gate is closed. The
+        // retained history stays and sampling resumes when the gate opens.
+        if (!RuntimeSwitch.Enabled) return;
+
         MetricSample sample;
         try
         {

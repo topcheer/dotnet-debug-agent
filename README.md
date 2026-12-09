@@ -474,6 +474,8 @@ resolver keys are reported as `null`.
     "MaxBodyBytes": 1048576,
     "RateLimitPerMinute": 60,
     "MetricsIntervalSeconds": 10,
+    "RuntimeToggle": false,
+    "EnabledFile": "",
     "AllowMutatingTools": false,
     "Llm": {
       "Provider": "openai",
@@ -490,7 +492,9 @@ Every setting can also be set with an environment variable, which always overrid
 
 | Env Var | Default | Description |
 |---------|---------|-------------|
-| `DEBUG_AGENT__ENABLED` / `DEBUG_AGENT_ENABLED` | `true` | Set `false` to make every `/agent` route answer 404 |
+| `DEBUG_AGENT__ENABLED` / `DEBUG_AGENT_ENABLED` | `true` | Set `false` to make every `/agent` route answer 404 (read once at start-up) |
+| `DEBUG_AGENT__RUNTIME_TOGGLE` / `DEBUG_AGENT_RUNTIME_TOGGLE` | `false` | Opt in to the runtime switch: the agent can then be switched off and on while it runs, through `DEBUG_AGENT_ENABLED_FILE` or `RuntimeSwitch.Enabled`. Without it the switch is inert and nothing changes |
+| `DEBUG_AGENT__ENABLED_FILE` / `DEBUG_AGENT_ENABLED_FILE` | *(empty = no file)* | Switch file, polled once a second (needs `DEBUG_AGENT_RUNTIME_TOGGLE=true`): `true`/`false` (also `1`/`0`, `yes`/`no`, `on`/`off`, `enabled`/`disabled`); it also decides the initial state. A missing or unparsable file keeps the last state |
 | `DEBUG_AGENT__BASE_PATH` / `DEBUG_AGENT_BASE_PATH` | `/agent` | Mount path |
 | `DEBUG_AGENT__API_KEY` / `DEBUG_AGENT_API_KEY` | *(empty = no auth)* | When set, the UI and all `/agent/api/*` require this key |
 | `DEBUG_AGENT__CORS_ORIGIN` / `DEBUG_AGENT_CORS_ORIGIN` | `*` | `Access-Control-Allow-Origin`; with an API key set, `*` means same-origin only |
@@ -527,6 +531,41 @@ endpoint-testing tools are refused in the same way. Set
 settings from environment variables (`LLM_API_KEY` / `OPENAI_API_KEY`, `LLM_BASE_URL`,
 `LLM_MODEL`, or the `DEBUG_AGENT__LLM__*` form). If such variables are present in your
 environment they now apply; an `AgentConfig` you pass yourself is never overridden.
+
+### Switching the agent on and off at runtime
+
+`DEBUG_AGENT_ENABLED` is read once, at start-up. To switch a running process, opt in explicitly:
+
+```bash
+export DEBUG_AGENT_RUNTIME_TOGGLE=true
+export DEBUG_AGENT_ENABLED_FILE=/etc/myapp/debug-agent.enabled   # optional
+```
+
+(or `"RuntimeToggle": true` and `"EnabledFile"` in the `DebugAgent` section of `appsettings.json`).
+With the opt-in the agent has a process-wide on/off gate with two sources:
+
+- **Switch file** - polled once a second. Content is `true`/`false` (also `1`/`0`,
+  `yes`/`no`, `on`/`off`, `enabled`/`disabled`); a missing or unparsable file keeps the
+  last state. The file also decides the initial state, so create it with `false` before
+  starting to start switched off. In a container, mount it from a ConfigMap or run
+  `kubectl exec <pod> -- sh -c 'echo false > /etc/myapp/debug-agent.enabled'`.
+- **From the application** - `RuntimeSwitch.Enabled = false` / `RuntimeSwitch.Enabled`
+  (namespace `DebugAgents`). `RuntimeSwitch.CanToggle` reports whether the setter has an
+  effect, i.e. whether the opt-in is on; the result stays until the file content changes.
+  The same two properties are available through dependency injection as `RuntimeSwitchAccessor`.
+  Use it to wire the switch to your own admin UI or config centre - authentication is then
+  the host's job.
+
+While the agent is switched off every `/agent` route answers 404 - before CORS, auth and
+rate limiting, so nothing of the agent is visible - and the flight recorder pauses (its
+history is kept for when the agent is switched back on). A request that already passed the
+gate, such as a streaming answer, finishes. Sessions, history and the ring buffers are kept.
+
+`DEBUG_AGENT_ENABLED=false` stays a hard-off: nothing is mapped or started and
+`RuntimeSwitch.Enabled = true` changes nothing (`CanToggle` is `false`). Without
+`DEBUG_AGENT_RUNTIME_TOGGLE` the switch is inert as well (`CanToggle` is `false` and the
+setter changes nothing). There is deliberately no HTTP endpoint for the switch: a
+switched-off agent must offer nothing to probe.
 
 ### Security in production
 
@@ -600,6 +639,7 @@ DebugAgent/
 ├── ChatPage.cs              # Embedded chat UI (single HTML page)
 ├── LogCapture.cs            # In-memory log ring buffer (500 entries)
 ├── MetricHistory.cs         # Flight recorder: metric sampler, 720-sample ring buffer, hosted service
+├── RuntimeSwitch.cs         # Runtime on/off gate: RuntimeSwitch.Enabled / CanToggle, switch-file poller
 ├── Middleware.cs            # AddDebugAgent() + MapDebugAgent() extensions
 └── Inspectors/
     ├── MetricHistoryInspector.cs     # Metric trends and history (get_metric_trends / get_metric_history)
@@ -628,7 +668,7 @@ DebugAgent/
 
 ## How It Works
 
-1. **AddDebugAgent()** captures the DI service collection snapshot and registers `DebugEngine`, `InMemoryLoggerProvider`, `AgentConfig` and the flight-recorder sampler (`MetricSamplerService`, an `IHostedService` that samples from host start and stops on host shutdown)
+1. **AddDebugAgent()** captures the DI service collection snapshot and registers `DebugEngine`, `InMemoryLoggerProvider`, `AgentConfig`, the flight-recorder sampler (`MetricSamplerService`, an `IHostedService` that samples from host start and stops on host shutdown) and `RuntimeSwitchAccessor` (the injectable runtime switch; inert unless `DEBUG_AGENT_RUNTIME_TOGGLE=true`)
 
 2. **MapDebugAgent()** initializes `AgentContext` with the `WebApplication` and maps two endpoints:
    - `GET /agent` — Chat UI

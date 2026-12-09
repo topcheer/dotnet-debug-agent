@@ -55,6 +55,21 @@ public class AgentConfig
     /// </summary>
     public int MetricsIntervalSeconds { get; set; } = MetricHistory.DefaultInterval;
 
+    /// <summary>
+    /// Opt in to the runtime switch (DEBUG_AGENT_RUNTIME_TOGGLE). Without it the switch is inert and
+    /// nothing changes; with it the agent's process-wide gate can be closed and opened while it
+    /// runs, from <see cref="EnabledFile"/> or <see cref="RuntimeSwitch"/>. DEBUG_AGENT_ENABLED=false
+    /// at start-up stays a hard-off that the switch can never undo.
+    /// </summary>
+    public bool RuntimeToggle { get; set; }
+
+    /// <summary>
+    /// Switch file (DEBUG_AGENT_ENABLED_FILE), polled once per second while <see cref="RuntimeToggle"/>
+    /// is on: true/false, 1/0, yes/no, on/off, enabled/disabled. It also decides the initial state.
+    /// Empty = no file.
+    /// </summary>
+    public string EnabledFile { get; set; } = "";
+
     public LLMConfig LLM { get; set; } = new();
 
     public static AgentConfig FromEnvironment()
@@ -85,6 +100,8 @@ public class AgentConfig
         RateLimitPerMinute = EnvInt("RATE_LIMIT", RateLimitPerMinute);
         AllowMutatingTools = EnvBool("ALLOW_MUTATING_TOOLS", AllowMutatingTools, legacyPlainName: false);
         MetricsIntervalSeconds = MetricHistory.NormalizeInterval(EnvInt("METRICS_INTERVAL_SECONDS", MetricsIntervalSeconds));
+        RuntimeToggle = EnvBool("RUNTIME_TOGGLE", RuntimeToggle, legacyPlainName: false);
+        EnabledFile = Env("ENABLED_FILE", EnabledFile);
         return this;
     }
 

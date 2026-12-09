@@ -18,6 +18,10 @@ public static class DebugAgentExtensions
     {
         var cfg = config ?? AgentConfig.FromEnvironment();
         services.AddSingleton(cfg);
+        // The runtime switch is process-wide and opt-in. A hard-off agent (Enabled=false) never
+        // configures it, so nothing inside the process can switch that agent on.
+        if (cfg.Enabled) RuntimeSwitch.Configure(cfg);
+        services.AddSingleton<RuntimeSwitchAccessor>();
         services.AddSingleton<DebugEngine>();
         services.AddSingleton<InMemoryLoggerProvider>();
         // Flight recorder: samples process metrics from host start and stops on shutdown.
@@ -46,6 +50,8 @@ public static class DebugAgentExtensions
             MaxBodyBytes = IntSetting("MaxBodyBytes", 1 << 20),
             RateLimitPerMinute = IntSetting("RateLimitPerMinute", 60),
             MetricsIntervalSeconds = MetricHistory.NormalizeInterval(IntSetting("MetricsIntervalSeconds", MetricHistory.DefaultInterval)),
+            RuntimeToggle = AgentConfig.TryParseBool(section["RuntimeToggle"], out var runtimeToggle) && runtimeToggle,
+            EnabledFile = Setting("EnabledFile") ?? "",
             AllowMutatingTools = AgentConfig.TryParseBool(section["AllowMutatingTools"], out var allowMutating) && allowMutating,
             LLM = new LLMConfig
             {
@@ -75,7 +81,9 @@ public static class DebugAgentExtensions
 
     /// <summary>
     /// Map the Debug Agent endpoints. Nothing is mapped when <see cref="AgentConfig.Enabled"/>
-    /// is false, so every agent route answers 404.
+    /// is false, so every agent route answers 404. With <see cref="AgentConfig.RuntimeToggle"/>
+    /// the routes stay mapped and <see cref="RuntimeSwitch.Enabled"/> closes the gate instead:
+    /// a closed gate answers 404 first, before CORS, auth and the rate limiter.
     /// SSE events: content, tool_start, tool_result, done, error, context_compressed
     /// </summary>
     public static WebApplication MapDebugAgent(this WebApplication app, string? basePath = null)
@@ -98,6 +106,14 @@ public static class DebugAgentExtensions
             if (!ctx.Request.Path.StartsWithSegments(path))
             {
                 await next();
+                return;
+            }
+
+            // Runtime switch, first: a closed gate answers 404 (status only, no body) before
+            // CORS, auth, preflight and the rate limiter, so nothing of the agent is visible.
+            if (!RuntimeSwitch.Enabled)
+            {
+                ctx.Response.StatusCode = StatusCodes.Status404NotFound;
                 return;
             }
 
