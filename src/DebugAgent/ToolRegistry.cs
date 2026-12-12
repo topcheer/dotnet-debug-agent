@@ -74,10 +74,31 @@ public class ToolRegistry
     private readonly object _gate = new();
     private readonly Dictionary<string, ToolDefinition> _tools = new();
     private readonly HashSet<Assembly> _discovered = new();
+    private long _version;
+    private List<object>? _cachedSchemas;
+    private long _cachedSchemasVersion = -1;
+    private bool _cachedSchemasAllowMutating;
+
+    /// <summary>
+    /// Snapshot key that changes whenever tools are added/updated or the mutating-tools gate flips.
+    /// Consumers caching derived views (such as the system prompt) compare against this stamp.
+    /// </summary>
+    internal (long Version, bool AllowMutating) CacheStamp
+    {
+        get
+        {
+            lock (_gate) return (_version, GlobalRegistry.MutatingToolsAllowed);
+        }
+    }
 
     public void Register(ToolDefinition tool)
     {
-        lock (_gate) _tools[tool.Name] = tool;
+        lock (_gate)
+        {
+            _tools[tool.Name] = tool;
+            _version++;
+            _cachedSchemas = null;
+        }
     }
 
     public ToolDefinition? Get(string name)
@@ -85,35 +106,61 @@ public class ToolRegistry
         lock (_gate) return _tools.GetValueOrDefault(name);
     }
 
-    /// <summary>The tools the LLM may currently be offered: mutating tools only while enabled.</summary>
+    /// <summary>The tools the LLM may currently be offered, sorted by name: mutating tools only while enabled.</summary>
     private List<ToolDefinition> Offered()
     {
-        lock (_gate) return _tools.Values.Where(t => !t.Mutating || GlobalRegistry.MutatingToolsAllowed).ToList();
+        lock (_gate) return OfferedLocked(GlobalRegistry.MutatingToolsAllowed);
     }
 
-    /// <summary>Names of the offered tools (the same gate as <see cref="AllSchemas"/>).</summary>
+    private List<ToolDefinition> OfferedLocked(bool allowMutating) =>
+        _tools.Values
+            .Where(t => !t.Mutating || allowMutating)
+            .OrderBy(t => t.Name, StringComparer.Ordinal)
+            .ToList();
+
+    /// <summary>Names of the offered tools in deterministic Ordinal order (the same gate as <see cref="AllSchemas"/>).</summary>
     public List<string> OfferedNames() => Offered().Select(t => t.Name).ToList();
 
     /// <summary>
-    /// Schemas for every tool the LLM may call: mutating tools are omitted while they
-    /// are disabled (<see cref="GlobalRegistry.MutatingToolsAllowed"/>).
+    /// Schemas for every tool the LLM may call, sorted by tool name and cached while the
+    /// registry and mutating-tools gate are unchanged. Mutating tools are omitted while disabled.
     /// </summary>
-    public List<object> AllSchemas() => Offered()
-    .Select(t => (object)new
+    public List<object> AllSchemas()
     {
-        type = "function",
-        function = new
+        var allowMutating = GlobalRegistry.MutatingToolsAllowed;
+        lock (_gate)
         {
-            name = t.Name,
-            description = t.Description,
-            parameters = new
+            if (_cachedSchemas != null
+                && _cachedSchemasVersion == _version
+                && _cachedSchemasAllowMutating == allowMutating)
             {
-                type = "object",
-                properties = t.Params.ToDictionary(p => p.Key, p => (object)new { type = p.Value.Type, description = p.Value.Description }),
-                required = t.Params.Where(p => p.Value.Required).Select(p => p.Key).ToList(),
-            },
-        },
-    }).ToList();
+                return _cachedSchemas;
+            }
+
+            var schemas = OfferedLocked(allowMutating)
+                .Select(t => (object)new
+                {
+                    type = "function",
+                    function = new
+                    {
+                        name = t.Name,
+                        description = t.Description,
+                        parameters = new
+                        {
+                            type = "object",
+                            properties = t.Params.ToDictionary(p => p.Key, p => (object)new { type = p.Value.Type, description = p.Value.Description }),
+                            required = t.Params.Where(p => p.Value.Required).Select(p => p.Key).ToList(),
+                        },
+                    },
+                })
+                .ToList();
+
+            _cachedSchemas = schemas;
+            _cachedSchemasVersion = _version;
+            _cachedSchemasAllowMutating = allowMutating;
+            return schemas;
+        }
+    }
 
     public object Execute(string name, Dictionary<string, object> args)
     {
@@ -176,7 +223,7 @@ public class ToolRegistry
 
     public List<string> Names()
     {
-        lock (_gate) return _tools.Keys.ToList();
+        lock (_gate) return _tools.Keys.OrderBy(k => k, StringComparer.Ordinal).ToList();
     }
 
     /// <summary>
@@ -241,6 +288,9 @@ public class ToolRegistry
                     };
                 }
             }
+
+            _version++;
+            _cachedSchemas = null;
         }
     }
 

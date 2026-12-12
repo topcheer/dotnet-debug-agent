@@ -28,15 +28,24 @@ public class DebugEngine
     private readonly ToolRegistry _tools;
     private readonly ContextCompressor _compressor;
     private readonly ConcurrentDictionary<string, ChatSession> _sessions = new();
+    private readonly object _promptLock = new();
+    private string? _cachedSystemPrompt;
+    private (long Version, bool AllowMutating) _cachedPromptStamp;
 
     public DebugEngine(AgentConfig? config = null)
+        : this(config ?? AgentConfig.FromEnvironment(), GlobalRegistry.Instance, discoverBuiltInTools: true)
     {
-        _config = config ?? AgentConfig.FromEnvironment();
-        _llm = new LLMClient(_config.LLM);
-        _tools = GlobalRegistry.Instance;
+    }
 
-        // Auto-discover tools
-        _tools.DiscoverTools(typeof(DebugEngine).Assembly);
+    // Internal overload so tests can exercise prompt caching/invalidation against an isolated registry.
+    internal DebugEngine(AgentConfig config, ToolRegistry tools, bool discoverBuiltInTools = false)
+    {
+        _config = config;
+        _llm = new LLMClient(_config.LLM);
+        _tools = tools;
+
+        if (discoverBuiltInTools)
+            _tools.DiscoverTools(typeof(DebugEngine).Assembly);
 
         // Mutating tools stay hidden and refused unless the operator opted in.
         GlobalRegistry.SetAllowMutatingTools(_config.AllowMutatingTools);
@@ -158,6 +167,8 @@ public class DebugEngine
     private async Task RunToolLoop(ChatSession session, ChatCallback callback)
     {
         int maxRounds = _config.LLM.MaxToolRounds;
+        var systemPrompt = SystemPrompt;
+        var toolSchemas = _tools.AllSchemas();
 
         for (int round = 0; round < maxRounds; round++)
         {
@@ -174,11 +185,9 @@ public class DebugEngine
 
             // Build the request
             var messages = new List<object>();
-            messages.Add(new { role = "system", content = SystemPrompt });
+            messages.Add(new { role = "system", content = systemPrompt });
             foreach (var msg in session.GetMessages())
                 messages.Add(msg.ToApiObject());
-
-            var toolSchemas = _tools.AllSchemas();
 
             var contentBuilder = new StringBuilder();
             List<ToolCallResult>? toolCalls = null;
@@ -262,7 +271,7 @@ public class DebugEngine
 
         // Reached max rounds — force final summary with tool_choice=none
         var finalMessages = new List<object>();
-        finalMessages.Add(new { role = "system", content = SystemPrompt });
+        finalMessages.Add(new { role = "system", content = systemPrompt });
         foreach (var msg in session.GetMessages())
             finalMessages.Add(msg.ToApiObject());
         finalMessages.Add(new
@@ -290,51 +299,55 @@ public class DebugEngine
         );
     }
 
-    // Internal so tests can check that the prompt only advertises the offered tools.
-    internal string SystemPrompt =>
-        $"""
-        You are an expert ASP.NET Core debugging assistant.
-        You are running INSIDE the developer's application and have direct access
-        to its runtime state through diagnostic tools.
-
-        ## Your Capabilities
-        You can call tools to inspect the live application. You have {_tools.OfferedNames().Count} tools available
-        across {CategorizeTools()} diagnostic categories. Key capabilities include:
-        - Runtime & GC diagnostics (heap, threads, GC stats)
-        - HTTP request analysis (active, slow, outbound)
-        - Database & EF Core queries, migrations
-        - Security, error tracking, health checks
-        - Cache, Redis, WebSocket connections
-        - CPU profiling, memory leak detection, snapshots
-        - Configuration, feature flags, endpoint testing
-        - Service collection (DI), background services, logging
-        - Deployment info, metrics, file handles
-
-        ## Workflow
-        1. Understand the developer's problem description
-        2. Proactively call the most relevant tools to gather diagnostic data — DO NOT just ask questions
-        3. Analyze the collected data to identify root causes
-        4. Provide clear, actionable solutions with data evidence
-
-        ## Guidelines
-        - Be proactive: gather data with tools before answering
-        - Always present data in a readable format (tables, bullet points)
-        - Respond in the same language the developer uses (Chinese/English/etc.)
-        - When you find a problem, explain the root cause and give concrete fix suggestions
-        - You can call multiple tools in parallel if they are independent
-        """;
-
-    private string CategorizeTools()
+    // Internal so tests can check prompt caching, stability, and offered-tool alignment.
+    internal string SystemPrompt
     {
-        var names = _tools.OfferedNames();
-        var categories = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        foreach (var name in names)
+        get
         {
-            var cat = ExtractCategory(name);
-            categories.TryGetValue(cat, out var count);
-            categories[cat] = count + 1;
+            var stamp = _tools.CacheStamp;
+            lock (_promptLock)
+            {
+                if (_cachedSystemPrompt != null && _cachedPromptStamp == stamp)
+                    return _cachedSystemPrompt;
+
+                _cachedSystemPrompt = BuildSystemPrompt();
+                _cachedPromptStamp = stamp;
+                return _cachedSystemPrompt;
+            }
         }
-        return $"{categories.Count} categories";
+    }
+
+    private string BuildSystemPrompt()
+    {
+        var offered = _tools.OfferedNames();
+        var categories = offered
+            .Select(ExtractCategory)
+            .Distinct(StringComparer.Ordinal)
+            .OrderBy(c => c, StringComparer.Ordinal)
+            .ToList();
+        var categoryList = categories.Count > 0 ? string.Join(", ", categories) : "none";
+
+        return $"""
+            You are an expert ASP.NET Core debugging assistant.
+            You are running INSIDE the developer's application and have direct access
+            to its runtime state through diagnostic tools.
+
+            ## Your Capabilities
+            You have {offered.Count} tools available across {categories.Count} diagnostic categories ({categoryList}). Refer to the tool definitions attached to this request for exact tool names, descriptions, and parameters.
+
+            ## Workflow
+            1. Understand the developer's problem description
+            2. Proactively call the most relevant tools to gather diagnostic data — DO NOT just ask questions
+            3. Analyze the collected data to identify root causes
+            4. Provide clear, actionable solutions with data evidence
+
+            ## Guidelines
+            - Be proactive: gather data with tools before answering
+            - Always present data in a readable format (tables, bullet points)
+            - Respond in the same language the developer uses (Chinese/English/etc.)
+            - When you find a problem, explain the root cause and give concrete fix suggestions
+            - You can call multiple tools in parallel if they are independent
+            """;
     }
 
     private static string ExtractCategory(string toolName)
