@@ -33,8 +33,8 @@ public static class LoggingInspector
             timestamp = e.Timestamp.ToString("HH:mm:ss.fff"),
             level = e.Level.ToString(),
             category = e.Category,
-            message = e.Message,
-            exception = e.Exception?.Message ?? "",
+            message = SecretMasker.RedactString(e.Message),
+            exception = SecretMasker.RedactString(e.Exception?.Message ?? ""),
         }).ToList();
 
         return new { total = result.Count, entries = result };
@@ -60,8 +60,8 @@ public static class LoggingInspector
                 timestamp = e.Timestamp.ToString("HH:mm:ss.fff"),
                 level = e.Level.ToString(),
                 category = e.Category,
-                message = e.Message,
-                exception = e.Exception?.Message ?? "",
+                message = SecretMasker.RedactString(e.Message),
+                exception = SecretMasker.RedactString(e.Exception?.Message ?? ""),
             })
             .ToList();
 

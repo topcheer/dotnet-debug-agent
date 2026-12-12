@@ -252,7 +252,7 @@ public class DebugEngine
                         ? new Dictionary<string, object>()
                         : JsonSerializer.Deserialize<Dictionary<string, object>>(arguments) ?? new();
                     var result = _tools.Execute(toolName, args);
-                    var jsonResult = JsonSerializer.Serialize(result);
+                    var jsonResult = SecretMasker.RedactJson(JsonSerializer.Serialize(result));
                     // Truncate very long results
                     if (jsonResult.Length > 8000)
                         jsonResult = jsonResult.Substring(0, 8000) + $"\n... (truncated, total {jsonResult.Length} chars)";
@@ -262,7 +262,7 @@ public class DebugEngine
                 }
                 catch (Exception e)
                 {
-                    var errorResult = $"{{\"error\": \"{e.Message}\"}}";
+                    var errorResult = JsonSerializer.Serialize(new { error = SecretMasker.RedactString(e.Message) });
                     callback.OnToolResult?.Invoke(toolName, errorResult);
                     session.AddMessage(ChatMessage.Tool(tc.Id, errorResult));
                 }

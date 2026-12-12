@@ -23,7 +23,7 @@ public static class CacheInspector
 
         var keyInfo = keys.Select(k => new
         {
-            key = k.ToString(),
+            key = SecretMasker.RedactString(k.ToString() ?? ""),
             key_type = k.GetType().Name,
         }).ToList();
 
@@ -76,12 +76,13 @@ public static class CacheInspector
 
         if (cache.TryGetValue(key, out var value))
         {
+            var raw = value?.ToString();
             return new
             {
-                key,
+                key = SecretMasker.RedactString(key),
                 found = true,
                 value_type = value?.GetType().Name ?? "null",
-                value = value?.ToString() ?? "(null)",
+                value = raw == null ? "(null)" : SecretMasker.MaskIfSecret(key, raw),
             };
         }
 
@@ -92,12 +93,14 @@ public static class CacheInspector
 
         if (match != null && cache.TryGetValue(match, out var ciValue))
         {
+            var matchedKey = match.ToString() ?? "";
+            var ciRaw = ciValue?.ToString();
             return new
             {
-                key = match.ToString(),
+                key = SecretMasker.RedactString(matchedKey),
                 found = true,
                 value_type = ciValue?.GetType().Name ?? "null",
-                value = ciValue?.ToString() ?? "(null)",
+                value = ciRaw == null ? "(null)" : SecretMasker.MaskIfSecret(matchedKey, ciRaw),
                 note = "Matched case-insensitively",
             };
         }

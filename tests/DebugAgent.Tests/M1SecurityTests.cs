@@ -206,8 +206,8 @@ public class M1SecurityTests
             ["M1MASK_API_KEY"] = "val-apikey",
             ["M1MASK_PRIVATE_KEY"] = "val-privkey",
             ["M1MASK_CREDENTIAL"] = "val-cred",
-            ["M1MASK_CONN_STR"] = "Server=db;Password=inline-secret",
-            ["M1MASK_API_AUTH"] = "Basic dXNlcjpwYXNz",
+            ["M1MASK_CONNECTION_STRING"] = "Server=db;Password=inline-secret",
+            ["M1MASK_AUTHORIZATION"] = "Basic dXNlcjpwYXNz",
         };
         const string nonSecretKey = "M1MASK_PUBLIC_NAME";
         const string nonSecretVal = "demo-service";
@@ -237,7 +237,7 @@ public class M1SecurityTests
             foreach (var kv in secrets)
             {
                 Assert.True(envVars.TryGetProperty(kv.Key, out var actual), $"missing env key {kv.Key}");
-                Assert.Equal("***masked***", actual.GetString());
+                Assert.Equal("[REDACTED]", actual.GetString());
             }
             Assert.Equal(nonSecretVal, envVars.GetProperty(nonSecretKey).GetString());
 
@@ -247,7 +247,7 @@ public class M1SecurityTests
             foreach (var kv in secrets)
             {
                 Assert.True(cfgMap.TryGetProperty(kv.Key, out var actual), $"missing config key {kv.Key}");
-                Assert.Equal("***masked***", actual.GetString());
+                Assert.Equal("[REDACTED]", actual.GetString());
             }
             Assert.Equal(nonSecretVal, cfgMap.GetProperty(nonSecretKey).GetString());
 
@@ -255,7 +255,7 @@ public class M1SecurityTests
             foreach (var kv in secrets)
             {
                 var valRes = Execute("get_configuration_value", new Dictionary<string, object> { ["key"] = kv.Key });
-                Assert.Equal("***masked***", valRes.GetProperty("value").GetString());
+                Assert.Equal("[REDACTED]", valRes.GetProperty("value").GetString());
             }
             var publicValRes = Execute("get_configuration_value", new Dictionary<string, object> { ["key"] = nonSecretKey });
             Assert.Equal(nonSecretVal, publicValRes.GetProperty("value").GetString());
@@ -287,10 +287,10 @@ public class M1SecurityTests
         Assert.Null(Error(res));
         var cfg = res.GetProperty("config_authentication");
         Assert.Equal("Bearer", cfg.GetProperty("DefaultScheme").GetString());
-        Assert.Equal("***masked***", cfg.GetProperty("ClientSecret").GetString());
-        Assert.Equal("***masked***", cfg.GetProperty("ApiKey").GetString());
-        Assert.Equal("***masked***", cfg.GetProperty("Password").GetString());
-        Assert.Equal("***masked***", cfg.GetProperty("SigningToken").GetString());
+        Assert.Equal("[REDACTED]", cfg.GetProperty("ClientSecret").GetString());
+        Assert.Equal("[REDACTED]", cfg.GetProperty("ApiKey").GetString());
+        Assert.Equal("[REDACTED]", cfg.GetProperty("Password").GetString());
+        Assert.Equal("[REDACTED]", cfg.GetProperty("SigningToken").GetString());
     }
 
     [Fact]
@@ -337,19 +337,19 @@ public class M1SecurityTests
     public void SecretMasker_MasksConnectionStringsAndUriPasswords()
     {
         Assert.Equal(
-            "Server=db;User Id=sa;Password=***;Encrypt=True",
+            "Server=db;User Id=sa;Password=[REDACTED];Encrypt=True",
             SecretMasker.MaskConnectionString("Server=db;User Id=sa;Password=MySecret!;Encrypt=True"));
         Assert.Equal(
-            "Server=db;Pwd=***;Password=***",
+            "Server=db;Pwd=[REDACTED];Password=[REDACTED]",
             SecretMasker.MaskConnectionString("Server=db;Pwd=first;Password=second"));
         Assert.Equal(
-            "localhost:6379,password=***,ssl=True",
+            "localhost:6379,password=[REDACTED],ssl=True",
             SecretMasker.MaskConnectionString("localhost:6379,password=redisSecret,ssl=True"));
         Assert.Equal(
-            "postgres://admin:***@db.internal:5432/orders",
+            "postgres://admin:[REDACTED]@db.internal:5432/orders",
             SecretMasker.MaskConnectionString("postgres://admin:s3cr3t@db.internal:5432/orders"));
         Assert.Equal(
-            "redis://:***@localhost:6379/0",
+            "redis://:[REDACTED]@localhost:6379/0",
             SecretMasker.MaskConnectionString("redis://:myredispass@localhost:6379/0"));
         Assert.Equal(
             "Data Source=orders.db",

@@ -64,9 +64,9 @@ public static class ErrorTrackingInspector
             {
                 timestamp = e.Timestamp.ToString("o"),
                 type = e.Type,
-                message = e.Message,
-                stack_trace = e.StackTrace.Length > 500 ? e.StackTrace[..500] + "..." : e.StackTrace,
-                request_path = e.RequestPath,
+                message = SecretMasker.RedactString(e.Message),
+                stack_trace = SecretMasker.RedactString(e.StackTrace.Length > 500 ? e.StackTrace[..500] + "..." : e.StackTrace),
+                request_path = SecretMasker.RedactString(e.RequestPath),
             }),
         };
     }

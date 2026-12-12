@@ -25,11 +25,11 @@ public static class HealthCheckInspector
             name = e.Key,
             status = e.Value.Status.ToString(),
             duration_ms = Math.Round(e.Value.Duration.TotalMilliseconds, 1),
-            description = e.Value.Description ?? "",
-            exception = e.Value.Exception?.Message ?? "",
+            description = SecretMasker.RedactString(e.Value.Description ?? ""),
+            exception = SecretMasker.RedactString(e.Value.Exception?.Message ?? ""),
             tags = e.Value.Tags.ToList(),
             data = e.Value.Data.Count > 0
-                ? e.Value.Data.ToDictionary(d => d.Key, d => d.Value?.ToString() ?? "")
+                ? e.Value.Data.ToDictionary(d => d.Key, d => SecretMasker.MaskIfSecret(d.Key, d.Value?.ToString() ?? ""))
                 : null,
         }).ToList();
 

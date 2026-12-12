@@ -159,10 +159,10 @@ public static class OutboundHttpInspector
                 timestamp = c.Timestamp.ToString("o"),
                 client_name = c.Name,
                 method = c.Method,
-                destination = c.Destination,
+                destination = SecretMasker.RedactString(c.Destination),
                 status_code = c.StatusCode,
                 duration_ms = Math.Round(c.DurationMs, 2),
-                error = c.Error ?? $"HTTP {c.StatusCode}",
+                error = SecretMasker.RedactString(c.Error ?? $"HTTP {c.StatusCode}"),
             })
             .ToList();
 

@@ -183,7 +183,9 @@ public static class NetworkConfigInspector
         try
         {
             var target = new Uri($"{scheme}://example.com/");
-            return proxy.IsBypassed(target) ? null : proxy.GetProxy(target)?.ToString();
+            if (proxy.IsBypassed(target)) return null;
+            var resolved = proxy.GetProxy(target)?.ToString();
+            return resolved == null ? null : SecretMasker.RedactString(resolved);
         }
         catch
         {

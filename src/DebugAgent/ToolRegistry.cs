@@ -195,7 +195,7 @@ public class ToolRegistry
         }
         catch (Exception e)
         {
-            return new { error = Unwrap(e).Message };
+            return new { error = SecretMasker.RedactString(Unwrap(e).Message) };
         }
     }
 

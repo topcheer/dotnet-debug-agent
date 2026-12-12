@@ -513,6 +513,10 @@ Every setting can also be set with an environment variable, which always overrid
 | `LLM_MAX_TOOL_ROUNDS` | `25` | Max tool-calling rounds |
 | `LLM_CONTEXT_WINDOW_TOKENS` | `100000` | Context window size |
 
+### Secret redaction
+
+Every tool result and error message passes through a recursive redactor before reaching the LLM, in addition to source-level masking in configuration, environment, auth, cache, database, Redis, HTTP, log, and health inspectors. Sensitive keys (word-root matching with metadata exemptions such as `password_policy`, `token_count`, `has_secret`, `Authority`, `MaxConnections`) and secret-shaped values (JWTs, PEM private keys, common key prefixes, URI credentials, connection-string passwords/keys, `Bearer`/`Basic` tokens, sensitive headers and query parameters) are always replaced with `[REDACTED]`. Redaction cannot be disabled by tool parameters, configuration, or environment variables.
+
 ### Troubleshooting is read-only by default
 
 Only read-only tools are offered to the model. Mutating tools are hidden from the

@@ -220,18 +220,19 @@ public static class EndpointTestingInspector
             sw.Stop();
 
             var respHeaders = resp.Headers
-                .ToDictionary(h => h.Key, h => string.Join(", ", h.Value));
+                .ToDictionary(h => h.Key, h => SecretMasker.MaskIfSecret(h.Key, string.Join(", ", h.Value)));
 
             // Track the test
             var passed = resp.IsSuccessStatusCode;
             EndpointTestTracker.RecordTest(method, path, (int)resp.StatusCode, passed);
 
-            var truncated = bodyCapExceeded || respBody.Length > 2000;
-            var preview = respBody.Length > 2000 ? respBody[..2000] : respBody;
+            var redactedBody = SecretMasker.RedactStringOrJson(respBody);
+            var truncated = bodyCapExceeded || redactedBody.Length > 2000;
+            var preview = redactedBody.Length > 2000 ? redactedBody[..2000] : redactedBody;
 
             return new
             {
-                url,
+                url = SecretMasker.RedactString(url),
                 method = method.ToUpperInvariant(),
                 status = (int)resp.StatusCode,
                 status_text = resp.StatusCode.ToString(),
@@ -246,7 +247,7 @@ public static class EndpointTestingInspector
             sw.Stop();
             return new
             {
-                url,
+                url = SecretMasker.RedactString(url),
                 method,
                 error = $"Request timed out after {(int)RequestTimeout.TotalSeconds}s",
                 duration_ms = Math.Round(sw.Elapsed.TotalMilliseconds, 2),
@@ -257,9 +258,9 @@ public static class EndpointTestingInspector
             sw.Stop();
             return new
             {
-                url,
+                url = SecretMasker.RedactString(url),
                 method,
-                error = ex.Message,
+                error = SecretMasker.RedactString(ex.Message),
                 duration_ms = Math.Round(sw.Elapsed.TotalMilliseconds, 2),
             };
         }
