@@ -109,7 +109,6 @@ public static class RuntimeInspector
     public static object GetEnvironmentVariables(string prefix = "")
     {
         var vars = Environment.GetEnvironmentVariables();
-        var secretPatterns = new[] { "KEY", "SECRET", "PASSWORD", "TOKEN", "CREDENTIAL" };
         var result = new Dictionary<string, string>();
 
         foreach (DictionaryEntry entry in vars)
@@ -121,10 +120,7 @@ public static class RuntimeInspector
                 !key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
                 continue;
 
-            if (secretPatterns.Any(s => key.ToUpperInvariant().Contains(s)))
-                result[key] = "***masked***";
-            else
-                result[key] = val;
+            result[key] = SecretMasker.MaskIfSecret(key, val);
         }
 
         return new { variables = result, count = result.Count };

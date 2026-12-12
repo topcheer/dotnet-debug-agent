@@ -56,7 +56,7 @@ public static class SecurityInspector
             if (authSection != null)
             {
                 foreach (var child in authSection.GetChildren())
-                    configSchemes[child.Key] = child.Value;
+                    configSchemes[child.Key] = SecretMasker.MaskIfSecretOrNull(child.Key, child.Value);
             }
         }
         catch { }

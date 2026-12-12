@@ -50,7 +50,7 @@ public static class EfCoreInspector
                 type = contextType.FullName ?? contextType.Name,
                 simple_name = contextType.Name,
                 lifetime = d.Lifetime.ToString(),
-                connection_string = connectionString != null ? MaskConnectionString(connectionString) : "(not found)",
+                connection_string = connectionString != null ? SecretMasker.MaskConnectionString(connectionString) : "(not found)",
             };
         }).ToList();
 
@@ -129,7 +129,7 @@ public static class EfCoreInspector
         {
             type = contextType.FullName,
             provider,
-            connection_string = connStr != null ? MaskConnectionString(connStr) : "(not available)",
+            connection_string = connStr != null ? SecretMasker.MaskConnectionString(connStr) : "(not available)",
             entity_types = entityTypes,
         };
     }
@@ -244,7 +244,7 @@ public static class EfCoreInspector
                     provider,
                     connection_state = connState,
                     database = connDb,
-                    connection_string = MaskConnectionString(connStr),
+                    connection_string = SecretMasker.MaskConnectionString(connStr),
                 });
             }
             catch (Exception ex)
@@ -272,24 +272,5 @@ public static class EfCoreInspector
                config[$"ConnectionStrings:{name}"] ??
                config.GetConnectionString(contextType.Name) ??
                config.GetConnectionString(name);
-    }
-
-    private static string MaskConnectionString(string connStr)
-    {
-        if (string.IsNullOrEmpty(connStr)) return "";
-        var patterns = new[] { "Password=", "Pwd=", "password=" };
-        var result = connStr;
-        foreach (var p in patterns)
-        {
-            var idx = result.IndexOf(p, StringComparison.OrdinalIgnoreCase);
-            if (idx >= 0)
-            {
-                var start = idx + p.Length;
-                var end = result.IndexOf(';', start);
-                if (end < 0) end = result.Length;
-                result = result[..start] + "***" + result[end..];
-            }
-        }
-        return result;
     }
 }

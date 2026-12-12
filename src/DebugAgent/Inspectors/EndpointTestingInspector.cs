@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
@@ -33,7 +34,24 @@ public record TestRecord(string Method, string Path, int Status, bool Passed, Da
 /// </summary>
 public static class EndpointTestingInspector
 {
-    private static readonly HttpClient _client = new() { Timeout = TimeSpan.FromSeconds(15) };
+    public const string AllowedHostsEnv = "DEBUG_AGENT_ENDPOINT_ALLOWED_HOSTS";
+
+    public const string ErrTargetRejected =
+        "endpoint target rejected: only loopback hosts or hosts in DEBUG_AGENT_ENDPOINT_ALLOWED_HOSTS are allowed";
+
+    internal static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(15);
+    internal const int MaxResponseBodyBytes = 1024 * 1024; // 1 MiB cap on response body reads
+
+    private static readonly SocketsHttpHandler _handler = new()
+    {
+        AllowAutoRedirect = false,
+        ConnectTimeout = TimeSpan.FromSeconds(5),
+    };
+
+    private static readonly HttpClient _client = new(_handler)
+    {
+        Timeout = RequestTimeout,
+    };
 
     private static string GetBaseUrl()
     {
@@ -43,6 +61,93 @@ public static class EndpointTestingInspector
             ?? Environment.GetEnvironmentVariable("DOTNET_URLS")
             ?? "http://localhost:5000";
         return urls.Split(';')[0].Trim();
+    }
+
+    private static string BuildTargetUrl(string path) =>
+        GetBaseUrl().TrimEnd('/') + "/" + path.TrimStart('/');
+
+    private static HashSet<string> GetAllowedHosts()
+    {
+        var raw = Environment.GetEnvironmentVariable("DEBUG_AGENT__ENDPOINT_ALLOWED_HOSTS")
+            ?? Environment.GetEnvironmentVariable(AllowedHostsEnv)
+            ?? "";
+        var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var part in raw.Split(',', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var host = part.Trim();
+            if (host.StartsWith('[') && host.EndsWith(']') && host.Length > 2)
+                host = host[1..^1];
+            if (host.Length > 0)
+                set.Add(host);
+        }
+        return set;
+    }
+
+    /// <summary>
+    /// Validates the final resolved target URL: http/https only, no userinfo, and host must be
+    /// loopback (localhost, 127.0.0.0/8, ::1) or an exact case-insensitive match in
+    /// DEBUG_AGENT_ENDPOINT_ALLOWED_HOSTS.
+    /// </summary>
+    public static bool IsEndpointTargetAllowed(string? url)
+    {
+        if (string.IsNullOrWhiteSpace(url))
+            return false;
+        if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri))
+            return false;
+        if (!uri.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase) &&
+            !uri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase))
+            return false;
+        if (!string.IsNullOrEmpty(uri.UserInfo))
+            return false;
+
+        var host = uri.DnsSafeHost;
+        if (string.IsNullOrEmpty(host))
+            return false;
+
+        if (host.Equals("localhost", StringComparison.OrdinalIgnoreCase))
+            return true;
+        if (IPAddress.TryParse(host, out var ip) && IPAddress.IsLoopback(ip))
+            return true;
+
+        return GetAllowedHosts().Contains(host);
+    }
+
+    private static async Task<(string Text, bool CapExceeded)> ReadBodyLimitedAsync(
+        HttpContent content, int maxBytes, CancellationToken ct)
+    {
+        await using var stream = await content.ReadAsStreamAsync(ct);
+        using var ms = new MemoryStream();
+        var buffer = new byte[8192];
+        var totalRead = 0;
+        var capExceeded = false;
+
+        while (true)
+        {
+            var remaining = maxBytes - totalRead;
+            var toRead = remaining > 0 ? Math.Min(buffer.Length, remaining) : 1;
+            var read = await stream.ReadAsync(buffer.AsMemory(0, toRead), ct);
+            if (read == 0)
+                break;
+
+            if (remaining <= 0)
+            {
+                capExceeded = true;
+                break;
+            }
+
+            ms.Write(buffer, 0, read);
+            totalRead += read;
+        }
+
+        var encoding = Encoding.UTF8;
+        var charset = content.Headers.ContentType?.CharSet;
+        if (!string.IsNullOrEmpty(charset))
+        {
+            try { encoding = Encoding.GetEncoding(charset.Trim('"')); }
+            catch { /* fall back to UTF-8 */ }
+        }
+
+        return (encoding.GetString(ms.GetBuffer(), 0, (int)ms.Length), capExceeded);
     }
 
     [DebugTool("test_endpoint", "Make an HTTP request to the app's own endpoint. Returns status, headers, body, duration_ms.")]
@@ -60,8 +165,9 @@ public static class EndpointTestingInspector
         if (refusal != null)
             return new { method, path, error = refusal };
 
-        var baseUrl = GetBaseUrl();
-        var url = baseUrl.TrimEnd('/') + "/" + path.TrimStart('/');
+        var url = BuildTargetUrl(path);
+        if (!IsEndpointTargetAllowed(url))
+            return new { url, method, path, error = ErrTargetRejected };
 
         var sw = Stopwatch.StartNew();
         try
@@ -108,16 +214,20 @@ public static class EndpointTestingInspector
                 req.Content = new StringContent(body, Encoding.UTF8, contentType);
             }
 
-            using var resp = await _client.SendAsync(req);
+            using var cts = new CancellationTokenSource(RequestTimeout);
+            using var resp = await _client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token);
+            var (respBody, bodyCapExceeded) = await ReadBodyLimitedAsync(resp.Content, MaxResponseBodyBytes, cts.Token);
             sw.Stop();
 
-            var respBody = await resp.Content.ReadAsStringAsync();
             var respHeaders = resp.Headers
                 .ToDictionary(h => h.Key, h => string.Join(", ", h.Value));
 
             // Track the test
             var passed = resp.IsSuccessStatusCode;
             EndpointTestTracker.RecordTest(method, path, (int)resp.StatusCode, passed);
+
+            var truncated = bodyCapExceeded || respBody.Length > 2000;
+            var preview = respBody.Length > 2000 ? respBody[..2000] : respBody;
 
             return new
             {
@@ -127,8 +237,19 @@ public static class EndpointTestingInspector
                 status_text = resp.StatusCode.ToString(),
                 duration_ms = Math.Round(sw.Elapsed.TotalMilliseconds, 2),
                 response_headers = respHeaders,
-                body = respBody.Length > 2000 ? respBody[..2000] + "... (truncated)" : respBody,
+                body = truncated ? preview + "... (truncated)" : preview,
                 body_length = respBody.Length,
+            };
+        }
+        catch (OperationCanceledException)
+        {
+            sw.Stop();
+            return new
+            {
+                url,
+                method,
+                error = $"Request timed out after {(int)RequestTimeout.TotalSeconds}s",
+                duration_ms = Math.Round(sw.Elapsed.TotalMilliseconds, 2),
             };
         }
         catch (Exception ex)
@@ -187,12 +308,18 @@ public static class EndpointTestingInspector
                 var path = t.TryGetProperty("path", out var p) ? p.GetString() ?? "/" : "/";
                 method = string.IsNullOrEmpty(method) ? "GET" : method.Trim().ToUpperInvariant();
 
-                // Refused entries (unsafe method while mutating tools are off, or a non-relative
-                // path) fail individually; the remaining entries still run.
+                // Refused entries (unsafe method while mutating tools are off, non-relative
+                // path, or disallowed target host) fail individually; the remaining entries still run.
                 var refusal = Refusal(method, path);
                 if (refusal != null)
                 {
                     testList.Add(new { index = i, method, path, error = refusal, passed = false });
+                    continue;
+                }
+
+                if (!IsEndpointTargetAllowed(BuildTargetUrl(path)))
+                {
+                    testList.Add(new { index = i, method, path, error = ErrTargetRejected, passed = false });
                     continue;
                 }
 

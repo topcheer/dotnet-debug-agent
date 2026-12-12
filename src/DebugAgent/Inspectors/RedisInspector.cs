@@ -174,7 +174,7 @@ public static class RedisInspector
             return new
             {
                 available = true,
-                configuration = config,
+                configuration = config != null ? SecretMasker.MaskConnectionString(config) : null,
                 key_info = extracted.Count > 0 ? extracted : null,
                 servers = serverInfo.GetValueOrDefault("servers"),
             };
@@ -222,7 +222,7 @@ public static class RedisInspector
             try
             {
                 var config = muxerType.GetProperty("Configuration")?.GetValue(muxer)?.ToString();
-                stats["configuration"] = config;
+                stats["configuration"] = config != null ? SecretMasker.MaskConnectionString(config) : null;
             }
             catch { }
 

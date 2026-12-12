@@ -9,8 +9,6 @@ namespace DebugAgents;
 /// </summary>
 public static class ConfigurationInspector
 {
-    private static readonly string[] SecretPatterns = { "KEY", "SECRET", "PASSWORD", "TOKEN", "CREDENTIAL", "CONN", "API" };
-
     [DebugTool("get_configuration_sources", "List all configuration providers (JSON, env vars, command line, etc.)")]
     public static object GetConfigurationSources()
     {
@@ -83,7 +81,7 @@ public static class ConfigurationInspector
         return new
         {
             key,
-            value = IsSecret(key) ? "***masked***" : value,
+            value = SecretMasker.MaskIfSecret(key, value),
             source_provider = sourceProvider ?? "Unknown",
         };
     }
@@ -96,7 +94,7 @@ public static class ConfigurationInspector
 
             if (child.Value != null)
             {
-                result[fullKey] = IsSecret(fullKey) ? "***masked***" : child.Value;
+                result[fullKey] = SecretMasker.MaskIfSecret(fullKey, child.Value);
             }
 
             var children = child.GetChildren().ToList();
@@ -105,11 +103,5 @@ public static class ConfigurationInspector
                 CollectKeys(child, fullKey, result);
             }
         }
-    }
-
-    private static bool IsSecret(string key)
-    {
-        var upper = key.ToUpperInvariant();
-        return SecretPatterns.Any(s => upper.Contains(s));
     }
 }
