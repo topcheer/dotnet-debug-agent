@@ -42,6 +42,13 @@ public class AgentConfig
     public int RateLimitPerMinute { get; set; } = 60;
 
     /// <summary>
+    /// Comma- or semicolon-separated IP addresses or CIDRs of additional trusted reverse proxies
+    /// (<c>DEBUG_AGENT_TRUSTED_PROXIES</c> / <c>DEBUG_AGENT__TRUSTED_PROXIES</c>). Loopback and
+    /// private-network peers are trusted by default; configure this when behind a public proxy.
+    /// </summary>
+    public string TrustedProxies { get; set; } = "";
+
+    /// <summary>
     /// Opt in to tools with side effects (trigger_gc, set_log_level, clear_cache, and
     /// non-GET/HEAD/OPTIONS requests through test_endpoint / batch_test_endpoints).
     /// Off by default: those tools are hidden from the LLM and refused.
@@ -98,6 +105,7 @@ public class AgentConfig
         MaxHistoryMessages = EnvInt("MAX_HISTORY", MaxHistoryMessages);
         MaxBodyBytes = EnvInt("MAX_BODY_BYTES", MaxBodyBytes);
         RateLimitPerMinute = EnvInt("RATE_LIMIT", RateLimitPerMinute);
+        TrustedProxies = Env("TRUSTED_PROXIES", TrustedProxies);
         AllowMutatingTools = EnvBool("ALLOW_MUTATING_TOOLS", AllowMutatingTools, legacyPlainName: false);
         MetricsIntervalSeconds = MetricHistory.NormalizeInterval(EnvInt("METRICS_INTERVAL_SECONDS", MetricsIntervalSeconds));
         RuntimeToggle = EnvBool("RUNTIME_TOGGLE", RuntimeToggle, legacyPlainName: false);

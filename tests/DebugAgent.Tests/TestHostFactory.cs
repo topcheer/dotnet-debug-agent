@@ -41,7 +41,10 @@ internal static class TestHostFactory
         return cfg;
     }
 
-    public static async Task<AgentApp> CreateAsync(Action<AgentConfig>? mutate = null, string? basePath = null)
+    public static async Task<AgentApp> CreateAsync(
+        Action<AgentConfig>? mutate = null,
+        string? basePath = null,
+        IPAddress? peerIp = null)
     {
         var builder = WebApplication.CreateBuilder();
         builder.WebHost.UseTestServer();
@@ -50,6 +53,14 @@ internal static class TestHostFactory
         builder.Services.AddDebugAgent(HardeningConfig(mutate));
 
         var app = builder.Build();
+        if (peerIp != null)
+        {
+            app.Use(async (ctx, next) =>
+            {
+                ctx.Connection.RemoteIpAddress = peerIp;
+                await next();
+            });
+        }
         app.MapDebugAgent(basePath);
         await app.StartAsync();
         return new AgentApp(app, app.GetTestClient());

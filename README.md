@@ -504,6 +504,7 @@ Every setting can also be set with an environment variable, which always overrid
 | `DEBUG_AGENT__MAX_HISTORY` / `DEBUG_AGENT_MAX_HISTORY` | `100` | Stored messages per session (oldest whole rounds dropped); `0` = unlimited |
 | `DEBUG_AGENT__MAX_BODY_BYTES` / `DEBUG_AGENT_MAX_BODY_BYTES` | `1048576` | Request body limit for POST endpoints (413 beyond); `0` = unlimited |
 | `DEBUG_AGENT__RATE_LIMIT` / `DEBUG_AGENT_RATE_LIMIT` | `60` | `POST /agent/api/chat` requests per client IP per minute (429 beyond); `0` = unlimited |
+| `DEBUG_AGENT__TRUSTED_PROXIES` / `DEBUG_AGENT_TRUSTED_PROXIES` | *(empty = loopback & private networks)* | Comma- or semicolon-separated IP addresses or CIDRs of additional trusted reverse proxies for `X-Forwarded-For` client IP resolution (`DebugAgent:TrustedProxies` in `appsettings.json`). When deployed behind a public reverse proxy, you must add its IP/CIDR here — otherwise `X-Forwarded-For` is ignored and all clients are counted as the proxy's address, sharing a single rate-limit budget |
 | `DEBUG_AGENT__ALLOW_MUTATING_TOOLS` / `DEBUG_AGENT_ALLOW_MUTATING_TOOLS` | `false` | Opt in to tools with side effects: `trigger_gc`, `set_log_level`, `clear_cache`, and non-GET/HEAD/OPTIONS requests through `test_endpoint` / `batch_test_endpoints` |
 | `DEBUG_AGENT__ENDPOINT_ALLOWED_HOSTS` / `DEBUG_AGENT_ENDPOINT_ALLOWED_HOSTS` | *(empty)* | Comma-separated extra hosts `test_endpoint` / `batch_test_endpoints` may target (exact host match, case-insensitive). The final URL is always checked: `http`/`https` only, no `user:password@`, and loopback or a listed host. Redirects are not followed |
 | `DEBUG_AGENT__METRICS_INTERVAL_SECONDS` / `DEBUG_AGENT_METRICS_INTERVAL_SECONDS` | `10` | Seconds between flight-recorder samples (`get_metric_trends` / `get_metric_history`); `0` disables sampling and both tools then answer with an error; any other value outside 1..3600 falls back to `10`. The last 720 samples are kept regardless |
@@ -586,8 +587,13 @@ export DEBUG_AGENT_ENABLED=false                     # or switch it off entirely
 With a key set, present it as `Authorization: Bearer <key>`, `X-API-Key: <key>`,
 or open the UI as `/agent?api_key=<key>` (the page then sends it as a Bearer
 header). CORS becomes same-origin only unless `DEBUG_AGENT_CORS_ORIGIN` names an
-explicit origin. `POST /api/chat` is rate-limited per client IP (first
-`X-Forwarded-For` hop when behind a proxy — only trust it behind one you control).
+explicit origin. `POST /api/chat` is rate-limited per client IP: `X-Forwarded-For` is
+honoured right-to-left only when the direct peer is loopback, a private network
+(`10/8`, `172.16/12`, `192.168/16`, `fc00::/7`, `fe80::/10`, `::1`), or listed in
+`DEBUG_AGENT_TRUSTED_PROXIES` (other forwarding headers such as `X-Real-IP` and
+`CF-Connecting-IP` are ignored). When deploying behind a public reverse proxy, add
+the proxy's IP or CIDR to `DEBUG_AGENT_TRUSTED_PROXIES`, otherwise all clients are
+counted as the proxy's IP and share one rate-limit budget.
 
 ## Demo Application
 

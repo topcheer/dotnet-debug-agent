@@ -298,12 +298,13 @@ public class AgentHttpHardeningTests
     [Fact]
     public async Task OtherClientIpHasItsOwnBudget()
     {
-        await using var agent = await TestHostFactory.CreateAsync(c => c.RateLimitPerMinute = 2);
+        // Requests arrive through a trusted loopback reverse proxy.
+        await using var agent = await TestHostFactory.CreateAsync(c => c.RateLimitPerMinute = 2, peerIp: IPAddress.Loopback);
 
         for (var i = 0; i < 3; i++)
         {
-            await agent.Client.PostAsync("/agent/api/chat",
-                new StringContent(TestHostFactory.OversizedBody(), Encoding.UTF8, "application/json"));
+            await TestHostFactory.SendAsync(agent.Client, HttpMethod.Post, "/agent/api/chat",
+                TestHostFactory.OversizedBody(), request => request.Headers.Add("X-Forwarded-For", "198.51.100.1"));
         }
 
         var other = await TestHostFactory.SendAsync(agent.Client, HttpMethod.Post, "/agent/api/chat",
@@ -340,14 +341,15 @@ public class AgentHttpHardeningTests
     // ── Request guard unit tests ─────────────────────────────────────────────
 
     [Theory]
-    [InlineData("203.0.113.5, 10.0.0.1", "203.0.113.5")]
-    [InlineData("203.0.113.5", "203.0.113.5")]
-    [InlineData("", "198.51.100.7")]
-    [InlineData(null, "198.51.100.7")]
-    public void ClientIpPrefersFirstForwardedHopThenRemoteAddress(string? forwarded, string expected)
+    [InlineData("10.0.0.2", "203.0.113.5, 10.0.0.1", "203.0.113.5")]
+    [InlineData("10.0.0.2", "203.0.113.5", "203.0.113.5")]
+    [InlineData("10.0.0.2", "", "10.0.0.2")]
+    [InlineData("10.0.0.2", null, "10.0.0.2")]
+    [InlineData("198.51.100.7", "203.0.113.5", "198.51.100.7")]
+    public void ClientIpHonoursXffOnlyFromTrustedProxyPeers(string peer, string? forwarded, string expected)
     {
         var ctx = new DefaultHttpContext();
-        ctx.Connection.RemoteIpAddress = IPAddress.Parse("198.51.100.7");
+        ctx.Connection.RemoteIpAddress = IPAddress.Parse(peer);
         if (forwarded != null) ctx.Request.Headers["X-Forwarded-For"] = forwarded;
 
         Assert.Equal(expected, RequestGuard.ClientIp(ctx.Request));

@@ -237,6 +237,7 @@ internal static class SecretMasker
 
     /// <summary>
     /// Recursively redacts a serialized JSON payload (objects, arrays, nested JSON strings, and plain strings).
+    /// Returns the original <paramref name="json"/> string reference unchanged when no redaction occurs.
     /// Falls back to <see cref="RedactString"/> if <paramref name="json"/> cannot be parsed.
     /// </summary>
     public static string RedactJson(string? json)
@@ -246,8 +247,8 @@ internal static class SecretMasker
         {
             var root = JsonNode.Parse(json);
             if (root == null) return json;
-            var redacted = RedactNode(root, parentKey: null, depth: 0);
-            return redacted?.ToJsonString() ?? "null";
+            var redacted = RedactNode(root, parentKey: null, depth: 0, out var changed);
+            return changed ? (redacted?.ToJsonString() ?? "null") : json;
         }
         catch (JsonException)
         {
@@ -258,11 +259,13 @@ internal static class SecretMasker
     /// <summary>
     /// If <paramref name="value"/> is a JSON object or array string, parses and recursively redacts it;
     /// otherwise applies value-pattern redaction via <see cref="RedactString"/>.
+    /// Returns the original <paramref name="value"/> reference unchanged when nothing is redacted.
     /// </summary>
-    public static string RedactStringOrJson(string? value) => RedactStringOrJson(value, 0);
+    public static string RedactStringOrJson(string? value) => RedactStringOrJson(value, 0, out _);
 
-    private static string RedactStringOrJson(string? value, int depth)
+    private static string RedactStringOrJson(string? value, int depth, out bool changed)
     {
+        changed = false;
         if (string.IsNullOrEmpty(value)) return value ?? "";
 
         if (depth < MaxJsonDepth)
@@ -275,7 +278,9 @@ internal static class SecretMasker
                     var parsed = JsonNode.Parse(value);
                     if (parsed is JsonObject or JsonArray)
                     {
-                        var redacted = RedactNode(parsed, parentKey: null, depth: depth + 1);
+                        var redacted = RedactNode(parsed, parentKey: null, depth: depth + 1, out var innerChanged);
+                        if (!innerChanged) return value;
+                        changed = true;
                         return redacted?.ToJsonString() ?? MaskedValue;
                     }
                 }
@@ -286,20 +291,33 @@ internal static class SecretMasker
             }
         }
 
-        return RedactString(value);
+        var scrubbed = RedactString(value);
+        if (string.Equals(scrubbed, value, StringComparison.Ordinal))
+            return value;
+        changed = true;
+        return scrubbed;
     }
 
-    private static JsonNode? RedactNode(JsonNode? node, string? parentKey, int depth)
+    private static JsonNode? RedactNode(JsonNode? node, string? parentKey, int depth, out bool changed)
     {
+        changed = false;
         if (node == null) return null;
 
         var kind = node.GetValueKind();
         if (parentKey != null && IsSecretKey(parentKey))
         {
             // M3 rule 2: redact strings, numbers, objects, and arrays; keep booleans and null.
-            return kind is JsonValueKind.String or JsonValueKind.Number or JsonValueKind.Object or JsonValueKind.Array
-                ? JsonValue.Create(MaskedValue)
-                : node;
+            if (kind is JsonValueKind.String or JsonValueKind.Number or JsonValueKind.Object or JsonValueKind.Array)
+            {
+                if (kind == JsonValueKind.String && node is JsonValue existing && existing.TryGetValue<string>(out var existingStr)
+                    && string.Equals(existingStr, MaskedValue, StringComparison.Ordinal))
+                {
+                    return node;
+                }
+                changed = true;
+                return JsonValue.Create(MaskedValue);
+            }
+            return node;
         }
 
         if (depth >= MaxJsonDepth)
@@ -311,9 +329,13 @@ internal static class SecretMasker
             foreach (var k in keys)
             {
                 var original = obj[k];
-                var updated = RedactNode(original, k, depth + 1);
-                if (!ReferenceEquals(updated, original))
-                    obj[k] = updated;
+                var updated = RedactNode(original, k, depth + 1, out var childChanged);
+                if (childChanged)
+                {
+                    changed = true;
+                    if (!ReferenceEquals(updated, original))
+                        obj[k] = updated;
+                }
             }
             return obj;
         }
@@ -323,17 +345,23 @@ internal static class SecretMasker
             for (var i = 0; i < arr.Count; i++)
             {
                 var original = arr[i];
-                var updated = RedactNode(original, null, depth + 1);
-                if (!ReferenceEquals(updated, original))
-                    arr[i] = updated;
+                var updated = RedactNode(original, null, depth + 1, out var childChanged);
+                if (childChanged)
+                {
+                    changed = true;
+                    if (!ReferenceEquals(updated, original))
+                        arr[i] = updated;
+                }
             }
             return arr;
         }
 
         if (kind == JsonValueKind.String && node is JsonValue val && val.TryGetValue<string>(out var str))
         {
-            var redacted = RedactStringOrJson(str, depth + 1);
-            return string.Equals(redacted, str, StringComparison.Ordinal) ? node : JsonValue.Create(redacted);
+            var redacted = RedactStringOrJson(str, depth + 1, out var strChanged);
+            if (!strChanged) return node;
+            changed = true;
+            return JsonValue.Create(redacted);
         }
 
         return node;

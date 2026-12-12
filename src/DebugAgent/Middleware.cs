@@ -49,6 +49,7 @@ public static class DebugAgentExtensions
             MaxHistoryMessages = IntSetting("MaxHistoryMessages", 100),
             MaxBodyBytes = IntSetting("MaxBodyBytes", 1 << 20),
             RateLimitPerMinute = IntSetting("RateLimitPerMinute", 60),
+            TrustedProxies = Setting("TrustedProxies") ?? "",
             MetricsIntervalSeconds = MetricHistory.NormalizeInterval(IntSetting("MetricsIntervalSeconds", MetricHistory.DefaultInterval)),
             RuntimeToggle = AgentConfig.TryParseBool(section["RuntimeToggle"], out var runtimeToggle) && runtimeToggle,
             EnabledFile = Setting("EnabledFile") ?? "",
@@ -99,6 +100,7 @@ public static class DebugAgentExtensions
         var path = NormalizeBasePath(basePath ?? cfg.BasePath);
         var engine = app.Services.GetRequiredService<DebugEngine>();
         var limiter = new RateLimiter(cfg.RateLimitPerMinute);
+        var trustedProxies = TrustedProxyList.Parse(cfg.TrustedProxies);
 
         // CORS + auth gate — applies to the UI and every route under the base path.
         app.Use(async (ctx, next) =>
@@ -142,7 +144,7 @@ public static class DebugAgentExtensions
         // method → rate limit → body limit/parse → engine
         app.MapPost($"{path}/api/chat", async (HttpContext ctx) =>
         {
-            if (!limiter.Allow(RequestGuard.ClientIp(ctx.Request)))
+            if (!limiter.Allow(RequestGuard.ClientIp(ctx.Request, trustedProxies)))
             {
                 await WriteJsonAsync(ctx, StatusCodes.Status429TooManyRequests, new { error = "rate limit exceeded, retry later" });
                 return;
@@ -332,20 +334,10 @@ internal static class RequestGuard
     }
 
     /// <summary>
-    /// Client IP for rate limiting: the first X-Forwarded-For hop (set by your proxy),
-    /// otherwise the remote address. Spoofable when not behind a trusted proxy.
+    /// Client IP for rate limiting; delegates to <see cref="ClientIpResolver.Resolve(HttpRequest, TrustedProxyList?)"/>.
     /// </summary>
-    public static string ClientIp(HttpRequest request)
-    {
-        var forwarded = request.Headers["X-Forwarded-For"].ToString();
-        if (!string.IsNullOrEmpty(forwarded))
-        {
-            var comma = forwarded.IndexOf(',');
-            return (comma >= 0 ? forwarded.Substring(0, comma) : forwarded).Trim();
-        }
-
-        return request.HttpContext.Connection.RemoteIpAddress?.ToString() ?? "";
-    }
+    public static string ClientIp(HttpRequest request, TrustedProxyList? trustedProxies = null) =>
+        ClientIpResolver.Resolve(request, trustedProxies);
 
     /// <summary>
     /// Reads the request body up to <paramref name="maxBytes"/> (0 = unlimited), never
