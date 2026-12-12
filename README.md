@@ -53,7 +53,7 @@ dotnet add <your-web-project> package DebugAgent
 The package is published on NuGet ([DebugAgent](https://www.nuget.org/packages/DebugAgent));
 to pin it in the project file:
 ```xml
-<PackageReference Include="DebugAgent" Version="0.8.1" />
+<PackageReference Include="DebugAgent" Version="0.8.2" />
 ```
 
 ### 2. Register and map the agent
