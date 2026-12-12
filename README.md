@@ -505,6 +505,7 @@ Every setting can also be set with an environment variable, which always overrid
 | `DEBUG_AGENT__MAX_BODY_BYTES` / `DEBUG_AGENT_MAX_BODY_BYTES` | `1048576` | Request body limit for POST endpoints (413 beyond); `0` = unlimited |
 | `DEBUG_AGENT__RATE_LIMIT` / `DEBUG_AGENT_RATE_LIMIT` | `60` | `POST /agent/api/chat` requests per client IP per minute (429 beyond); `0` = unlimited |
 | `DEBUG_AGENT__ALLOW_MUTATING_TOOLS` / `DEBUG_AGENT_ALLOW_MUTATING_TOOLS` | `false` | Opt in to tools with side effects: `trigger_gc`, `set_log_level`, `clear_cache`, and non-GET/HEAD/OPTIONS requests through `test_endpoint` / `batch_test_endpoints` |
+| `DEBUG_AGENT__ENDPOINT_ALLOWED_HOSTS` / `DEBUG_AGENT_ENDPOINT_ALLOWED_HOSTS` | *(empty)* | Comma-separated extra hosts `test_endpoint` / `batch_test_endpoints` may target (exact host match, case-insensitive). The final URL is always checked: `http`/`https` only, no `user:password@`, and loopback or a listed host. Redirects are not followed |
 | `DEBUG_AGENT__METRICS_INTERVAL_SECONDS` / `DEBUG_AGENT_METRICS_INTERVAL_SECONDS` | `10` | Seconds between flight-recorder samples (`get_metric_trends` / `get_metric_history`); `0` disables sampling and both tools then answer with an error; any other value outside 1..3600 falls back to `10`. The last 720 samples are kept regardless |
 | `LLM_BASE_URL` | `https://open.bigmodel.cn/api/coding/paas/v4` | LLM endpoint |
 | `LLM_API_KEY` (or `OPENAI_API_KEY`) | (required) | LLM provider key |
