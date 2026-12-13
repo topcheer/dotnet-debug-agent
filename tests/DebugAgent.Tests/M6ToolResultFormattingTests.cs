@@ -323,6 +323,22 @@ public class M6ToolResultFormattingTests
     }
 
     [Fact]
+    public void TopLevelString_WhenTheWrapperDoesNotFit_FallsBackInsteadOfReturningTheBareTrimmedString()
+    {
+        var original = JsonSerializer.Serialize(new string('x', 50000), ToolResultFormatter.JsonOptions);
+
+        var output = FormatJson(original, MinBudget); // the wrapper is about 2060 chars: too big for 1000
+
+        Assert.True(output.Length <= MinBudget, $"fallback {output.Length} > budget {MinBudget}");
+        using var doc = JsonDocument.Parse(output);
+        Assert.Equal(JsonValueKind.Object, doc.RootElement.ValueKind);
+        Assert.Equal("result too large", doc.RootElement.GetProperty("error").GetString());
+        Assert.Equal(original.Length, doc.RootElement.GetProperty("chars").GetInt64());
+        Assert.Equal(601, doc.RootElement.GetProperty("preview").GetString()!.Length);
+        Assert.False(output.StartsWith("\"", StringComparison.Ordinal)); // never the bare trimmed string
+    }
+
+    [Fact]
     public void TopLevelNumberBooleanOrNull_IsLeftAlone()
     {
         foreach (var json in new[] { "123456", "true", "null" })
