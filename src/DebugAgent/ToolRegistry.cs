@@ -356,56 +356,139 @@ public class ToolRegistry
         });
         deadlineCts.CancelAfter(limit);
 
-        var workerTask = Task.Run(async () =>
+        void CompleteSuccess(object? rawResult)
         {
-            using var tokenScope = ToolExecutionContext.Push(linkedCts.Token);
+            if (deadlineCts.IsCancellationRequested)
+                tcs.TrySetResult(new { error = FormatTimeoutError(name, limit) });
+            else
+                tcs.TrySetResult(rawResult ?? new { });
+        }
+
+        void CompleteError(Exception e)
+        {
+            if (deadlineCts.IsCancellationRequested)
+                tcs.TrySetResult(new { error = FormatTimeoutError(name, limit) });
+            else
+                tcs.TrySetResult(new { error = SecretMasker.RedactString(Unwrap(e).Message) });
+        }
+
+        void Cleanup()
+        {
+            ReleaseSlot();
+            deadlineReg.Dispose();
+            linkedCts.Dispose();
+            deadlineCts.Dispose();
+        }
+
+        async Task ObserveUnexpectedTaskAsync(Task task)
+        {
             try
             {
-                object? rawResult;
-                if (tool.AsyncFunc != null)
-                {
-                    rawResult = await tool.AsyncFunc(args, linkedCts.Token).ConfigureAwait(false);
-                }
-                else if (tool.FuncWithToken != null)
-                {
-                    rawResult = tool.FuncWithToken(args, linkedCts.Token);
-                    if (rawResult is Task task)
-                        rawResult = await UnwrapTaskAsync(task).ConfigureAwait(false);
-                }
-                else
-                {
-                    rawResult = tool.Func(args);
-                    if (rawResult is Task task)
-                        rawResult = await UnwrapTaskAsync(task).ConfigureAwait(false);
-                }
-
-                if (deadlineCts.IsCancellationRequested)
-                    tcs.TrySetResult(new { error = FormatTimeoutError(name, limit) });
-                else
-                    tcs.TrySetResult(rawResult ?? new { });
+                var unwrapped = await UnwrapTaskAsync(task).ConfigureAwait(false);
+                CompleteSuccess(unwrapped);
             }
             catch (Exception e)
             {
-                if (deadlineCts.IsCancellationRequested)
-                    tcs.TrySetResult(new { error = FormatTimeoutError(name, limit) });
-                else
-                    tcs.TrySetResult(new { error = SecretMasker.RedactString(Unwrap(e).Message) });
+                CompleteError(e);
             }
             finally
             {
-                ReleaseSlot();
-                deadlineReg.Dispose();
-                linkedCts.Dispose();
-                deadlineCts.Dispose();
+                Cleanup();
             }
-        });
+        }
 
-        // Observe any eventual fault on an abandoned worker task so TaskScheduler.UnobservedTaskException never fires.
-        _ = workerTask.ContinueWith(
-            static t => _ = t.Exception,
-            CancellationToken.None,
-            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
-            TaskScheduler.Default);
+        if (tool.AsyncFunc != null || tool.IsAsync)
+        {
+            // Async tools start immediately without queueing behind blocked ThreadPool workers
+            // and release their thread as soon as they await.
+            async Task RunAsyncTool()
+            {
+                using var tokenScope = ToolExecutionContext.Push(linkedCts.Token);
+                try
+                {
+                    object? rawResult;
+                    if (tool.AsyncFunc != null)
+                    {
+                        rawResult = await tool.AsyncFunc(args, linkedCts.Token).ConfigureAwait(false);
+                    }
+                    else if (tool.FuncWithToken != null)
+                    {
+                        rawResult = tool.FuncWithToken(args, linkedCts.Token);
+                        if (rawResult is Task task)
+                            rawResult = await UnwrapTaskAsync(task).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        rawResult = tool.Func(args);
+                        if (rawResult is Task task)
+                            rawResult = await UnwrapTaskAsync(task).ConfigureAwait(false);
+                    }
+
+                    CompleteSuccess(rawResult);
+                }
+                catch (Exception e)
+                {
+                    CompleteError(e);
+                }
+                finally
+                {
+                    Cleanup();
+                }
+            }
+
+            var workerTask = RunAsyncTool();
+            _ = workerTask.ContinueWith(
+                static t => _ = t.Exception,
+                CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
+        else
+        {
+            // Synchronous tools run on a dedicated background thread (strictly bounded by MaxInFlight)
+            // so accepted calls start immediately with no queue wait and stuck sync calls never
+            // starve the ASP.NET Core ThreadPool.
+            var thread = new Thread(() =>
+            {
+                Task? unexpectedTask = null;
+                using (ToolExecutionContext.Push(linkedCts.Token))
+                {
+                    try
+                    {
+                        var rawResult = tool.FuncWithToken != null
+                            ? tool.FuncWithToken(args, linkedCts.Token)
+                            : tool.Func(args);
+                        if (rawResult is Task task)
+                            unexpectedTask = task;
+                        else
+                            CompleteSuccess(rawResult);
+                    }
+                    catch (Exception e)
+                    {
+                        CompleteError(e);
+                    }
+                }
+
+                if (unexpectedTask != null)
+                {
+                    var cont = ObserveUnexpectedTaskAsync(unexpectedTask);
+                    _ = cont.ContinueWith(
+                        static t => _ = t.Exception,
+                        CancellationToken.None,
+                        TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                        TaskScheduler.Default);
+                }
+                else
+                {
+                    Cleanup();
+                }
+            })
+            {
+                IsBackground = true,
+                Name = "debug-agent-tool",
+            };
+            thread.Start();
+        }
 
         return await tcs.Task.ConfigureAwait(false);
     }

@@ -236,6 +236,94 @@ public class M5TimeoutAndConcurrencyTests
     }
 
     [Fact]
+    public async Task TimeoutBackstop_SyncStuckBurst_NeverQueuesAcceptedHealthyToolsAndRecoversInOneStuckDuration()
+    {
+        // Use a bound larger than ProcessorCount (or at least 16) so a ThreadPool-queued
+        // implementation would starve and queue accepted calls behind stuck ones.
+        var bound = Math.Max(16, Environment.ProcessorCount + 6);
+        const int stuckMs = 500;
+        var reg = new ToolRegistry
+        {
+            DefaultTimeoutOverride = TimeSpan.FromMilliseconds(120),
+            MaxInFlight = bound,
+        };
+
+        var startedCount = 0;
+        reg.Register(new ToolDefinition
+        {
+            Name = "sync_stuck",
+            Description = "synchronously blocks ignoring cancellation",
+            IsAsync = false,
+            Func = _ =>
+            {
+                Interlocked.Increment(ref startedCount);
+                Thread.Sleep(stuckMs);
+                return new { stuck = true };
+            },
+        });
+        reg.Register(new ToolDefinition
+        {
+            Name = "sync_trivial",
+            Description = "fast synchronous tool",
+            IsAsync = false,
+            Func = _ => new { ok = true },
+        });
+
+        // Warm-up with 1 trivial call (far fewer live workers than the bound).
+        var warm = JsonSerializer.SerializeToElement(await reg.ExecuteAsync("sync_trivial", new Dictionary<string, object>()));
+        Assert.True(warm.GetProperty("ok").GetBoolean());
+
+        // Part A: (bound - 1) sync stuck calls + 1 healthy trivial call into the last slot.
+        // The accepted healthy tool must start immediately and succeed well before its 120ms deadline
+        // (never timing out from queue wait behind stuck calls).
+        var partATasks = Enumerable.Range(0, bound - 1)
+            .Select(_ => reg.ExecuteAsync("sync_stuck", new Dictionary<string, object>()))
+            .ToArray();
+
+        // Give the stuck calls a brief moment to enter execution, then issue the healthy tool.
+        await SpinWaitUntilAsync(() => Volatile.Read(ref startedCount) >= bound - 1, 500);
+        Assert.Equal(bound - 1, Volatile.Read(ref startedCount));
+
+        var healthySw = Stopwatch.StartNew();
+        var healthyResult = JsonSerializer.SerializeToElement(await reg.ExecuteAsync("sync_trivial", new Dictionary<string, object>()));
+        healthySw.Stop();
+        Assert.False(healthyResult.TryGetProperty("error", out _), $"Accepted healthy tool must not time out in a queue: {healthyResult}");
+        Assert.True(healthyResult.GetProperty("ok").GetBoolean());
+        Assert.True(healthySw.ElapsedMilliseconds < 120, $"Healthy tool waited in queue: {healthySw.ElapsedMilliseconds}ms");
+
+        await Task.WhenAll(partATasks);
+        await SpinWaitUntilAsync(() => reg.InFlightCount == 0, stuckMs + 1000);
+        Assert.Equal(0, reg.InFlightCount);
+
+        // Part B: Full saturation burst of `bound` stuck calls + 4 overflow calls.
+        // All `bound` accepted calls must start immediately and recover within ~1x stuck duration.
+        Interlocked.Exchange(ref startedCount, 0);
+        var burstSw = Stopwatch.StartNew();
+        var burstTasks = Enumerable.Range(0, bound + 4)
+            .Select(_ => reg.ExecuteAsync("sync_stuck", new Dictionary<string, object>()))
+            .ToArray();
+        var burstResults = await Task.WhenAll(burstTasks);
+
+        var timedOut = burstResults.Count(r => ErrorOf(r) == "tool 'sync_stuck' timed out after 0.12 seconds");
+        var rejected = burstResults.Count(r => (ErrorOf(r) ?? "").Contains("rejected: too many tools already running"));
+        Assert.Equal(bound, timedOut);
+        Assert.Equal(4, rejected);
+        Assert.Equal(bound, Volatile.Read(ref startedCount));
+
+        // Healthy tool must recover within ~1x stuck duration (not multiples of stuckMs).
+        await SpinWaitUntilAsync(() => reg.InFlightCount < bound, stuckMs + 400);
+        var recovered = JsonSerializer.SerializeToElement(await reg.ExecuteAsync("sync_trivial", new Dictionary<string, object>()));
+        burstSw.Stop();
+
+        Assert.True(recovered.GetProperty("ok").GetBoolean(), $"Expected healthy recovery, got {recovered}");
+        Assert.True(burstSw.ElapsedMilliseconds < stuckMs * 2,
+            $"Recovery took {burstSw.ElapsedMilliseconds}ms (expected ~1x stuck duration {stuckMs}ms, < {stuckMs * 2}ms)");
+
+        await SpinWaitUntilAsync(() => reg.InFlightCount == 0, 1000);
+        Assert.Equal(0, reg.InFlightCount);
+    }
+
+    [Fact]
     public async Task TimeoutBackstop_ConfigEnvAndPerToolOverride()
     {
         var prevA = Environment.GetEnvironmentVariable("DEBUG_AGENT_TOOL_TIMEOUT_SECONDS");
