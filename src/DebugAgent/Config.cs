@@ -63,6 +63,14 @@ public class AgentConfig
     public int ToolTimeoutSeconds { get; set; } = ToolRegistry.DefaultToolTimeoutSeconds;
 
     /// <summary>
+    /// Character budget for one tool result (<c>DEBUG_AGENT_TOOL_RESULT_MAX_CHARS</c> /
+    /// <c>DEBUG_AGENT__TOOL_RESULT_MAX_CHARS</c>, configuration key <c>ToolResultMaxChars</c>). Default 12000.
+    /// Unset, empty or not an integer means 12000; integers are clamped to 1000..100000. Results over the
+    /// budget are trimmed by shape (arrays, long strings, depth) and always arrive as valid JSON.
+    /// </summary>
+    public int ToolResultMaxChars { get; set; } = ToolResultFormatter.DefaultBudget;
+
+    /// <summary>
     /// Seconds between flight-recorder samples (DEBUG_AGENT_METRICS_INTERVAL_SECONDS). Default 10;
     /// 0 disables sampling and both metric tools then answer with an error naming the variable;
     /// any other value outside 1..3600 falls back to the default. The last 720 samples are kept.
@@ -115,6 +123,7 @@ public class AgentConfig
         TrustedProxies = Env("TRUSTED_PROXIES", TrustedProxies);
         AllowMutatingTools = EnvBool("ALLOW_MUTATING_TOOLS", AllowMutatingTools, legacyPlainName: false);
         ToolTimeoutSeconds = NormalizeToolTimeout(EnvInt("TOOL_TIMEOUT_SECONDS", ToolTimeoutSeconds));
+        ToolResultMaxChars = ParseToolResultBudget(Env("TOOL_RESULT_MAX_CHARS", ""), ToolResultMaxChars);
         MetricsIntervalSeconds = MetricHistory.NormalizeInterval(EnvInt("METRICS_INTERVAL_SECONDS", MetricsIntervalSeconds));
         RuntimeToggle = EnvBool("RUNTIME_TOGGLE", RuntimeToggle, legacyPlainName: false);
         EnabledFile = Env("ENABLED_FILE", EnabledFile);
@@ -138,6 +147,14 @@ public class AgentConfig
 
     internal static int NormalizeToolTimeout(int seconds) =>
         seconds > 0 ? seconds : ToolRegistry.DefaultToolTimeoutSeconds;
+
+    /// <summary>
+    /// Parses the tool-result budget: unset, empty or not an integer (floats included) keeps
+    /// <paramref name="fallback"/> (itself clamped); an integer is clamped to 1000..100000, so 0 and
+    /// negatives become 1000. Unlike the timeout, a smaller budget is still usable.
+    /// </summary>
+    internal static int ParseToolResultBudget(string? raw, int fallback) =>
+        ToolResultFormatter.ParseBudget(raw, fallback);
 
     private static bool EnvBool(string key, bool def, bool legacyPlainName)
     {

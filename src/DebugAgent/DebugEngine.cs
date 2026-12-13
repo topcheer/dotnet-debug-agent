@@ -29,6 +29,7 @@ public class DebugEngine
     private readonly ContextCompressor _compressor;
     private readonly ConcurrentDictionary<string, ChatSession> _sessions = new();
     private readonly object _promptLock = new();
+    private readonly int _toolResultMaxChars;
     private string? _cachedSystemPrompt;
     private (long Version, bool AllowMutating) _cachedPromptStamp;
 
@@ -53,6 +54,7 @@ public class DebugEngine
         WarnIfUnauthenticated(_config);
 
         _compressor = new ContextCompressor(_llm, _config.LLM.ContextWindowTokens, 3);
+        _toolResultMaxChars = ToolResultFormatter.NormalizeBudget(_config.ToolResultMaxChars);
     }
 
     private static int _warningEmitted;
@@ -366,20 +368,17 @@ public class DebugEngine
         CancellationToken cancellationToken)
     {
         if (parseError != null)
-            return JsonSerializer.Serialize(new { error = SecretMasker.RedactString(parseError) });
+            return ToolResultFormatter.Format(new { error = SecretMasker.RedactString(parseError) }, _toolResultMaxChars);
 
         try
         {
             var result = await _tools.ExecuteAsync(toolName, args ?? new Dictionary<string, object>(), cancellationToken).ConfigureAwait(false);
-            var jsonResult = SecretMasker.RedactJson(JsonSerializer.Serialize(result));
-            // Truncate very long results
-            if (jsonResult.Length > 8000)
-                jsonResult = jsonResult.Substring(0, 8000) + $"\n... (truncated, total {jsonResult.Length} chars)";
-            return jsonResult;
+            // Serialize + redact, then trim by shape within the budget (M6); within budget the string is untouched.
+            return ToolResultFormatter.Format(result, _toolResultMaxChars);
         }
         catch (Exception e)
         {
-            return JsonSerializer.Serialize(new { error = SecretMasker.RedactString(e.Message) });
+            return ToolResultFormatter.Format(new { error = SecretMasker.RedactString(e.Message) }, _toolResultMaxChars);
         }
     }
 

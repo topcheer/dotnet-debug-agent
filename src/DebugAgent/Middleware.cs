@@ -55,6 +55,7 @@ public static class DebugAgentExtensions
             EnabledFile = Setting("EnabledFile") ?? "",
             AllowMutatingTools = AgentConfig.TryParseBool(section["AllowMutatingTools"], out var allowMutating) && allowMutating,
             ToolTimeoutSeconds = AgentConfig.NormalizeToolTimeout(IntSetting("ToolTimeoutSeconds", ToolRegistry.DefaultToolTimeoutSeconds)),
+            ToolResultMaxChars = AgentConfig.ParseToolResultBudget(Setting("ToolResultMaxChars"), ToolResultFormatter.DefaultBudget),
             LLM = new LLMConfig
             {
                 BaseUrl = section["Llm:BaseUrl"] ?? "https://open.bigmodel.cn/api/coding/paas/v4",

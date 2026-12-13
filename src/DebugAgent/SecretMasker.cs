@@ -249,7 +249,8 @@ internal static class SecretMasker
             var root = JsonNode.Parse(json);
             if (root == null) return json;
             var redacted = RedactNode(root, parentKey: null, depth: 0, out var changed);
-            return changed ? (redacted?.ToJsonString() ?? "null") : json;
+            // Tool-result serialization keeps non-ASCII unescaped (M6 rule 9).
+            return changed ? (redacted?.ToJsonString(ToolResultFormatter.JsonOptions) ?? "null") : json;
         }
         catch (JsonException)
         {
@@ -282,7 +283,7 @@ internal static class SecretMasker
                         var redacted = RedactNode(parsed, parentKey: null, depth: depth + 1, out var innerChanged);
                         if (!innerChanged) return value;
                         changed = true;
-                        return redacted?.ToJsonString() ?? MaskedValue;
+                        return redacted?.ToJsonString(ToolResultFormatter.JsonOptions) ?? MaskedValue;
                     }
                 }
                 catch (JsonException)
