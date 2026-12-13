@@ -183,7 +183,7 @@ public static class CpuProfileInspector
             if (CpuProfileState.IsProfiling)
                 return new { error = "CPU profiling is already active. Call stop_cpu_profile first." };
 
-            var duration = Math.Clamp(duration_seconds, 1, 300);
+            var duration = Math.Clamp(duration_seconds, 1, 120);
 
             CpuProfileState.ClearProfiles();
             CpuProfileState.StartProfiling();

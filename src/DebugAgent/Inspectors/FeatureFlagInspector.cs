@@ -45,8 +45,10 @@ public static class FeatureFlagRegistry
 /// </summary>
 public static class FeatureFlagInspector
 {
+    private static readonly TimeSpan FeatureFlagTimeout = TimeSpan.FromSeconds(5);
+
     [DebugTool("get_feature_flags", "List registered feature flags with their state (on/off, variant)")]
-    public static object GetFeatureFlags()
+    public static async Task<object> GetFeatureFlags()
     {
         var flags = FeatureFlagRegistry.GetAll();
 
@@ -64,27 +66,25 @@ public static class FeatureFlagInspector
                 var fm = AgentContext.Services.GetService(fmType);
                 if (fm != null)
                 {
-                    // Try to enumerate feature names asynchronously
+                    using var timeoutCts = new CancellationTokenSource(FeatureFlagTimeout);
+                    using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ToolExecutionContext.CurrentToken, timeoutCts.Token);
+
                     var getFeatureNamesAsync = fmType.GetMethod("GetFeatureNamesAsync");
                     if (getFeatureNamesAsync != null)
                     {
-                        var task = getFeatureNamesAsync.Invoke(fm, null) as dynamic;
-                        if (task != null)
+                        var enumerable = getFeatureNamesAsync.Invoke(fm, null);
+                        if (enumerable is IAsyncEnumerable<string> asyncNames)
                         {
-                            task.Wait();
-                            var enumerator = task.Result;
-                            while (enumerator.MoveNextAsync().Result)
+                            var isEnabledAsync = fmType.GetMethod("IsEnabledAsync", new[] { typeof(string) });
+                            await foreach (var flagName in asyncNames.WithCancellation(linkedCts.Token).ConfigureAwait(false))
                             {
-                                var flagName = enumerator.Current?.ToString() ?? "";
-                                var isEnabledAsync = fmType.GetMethod("IsEnabledAsync", new[] { typeof(string) });
-                                if (isEnabledAsync != null)
+                                if (isEnabledAsync?.Invoke(fm, new object[] { flagName }) is Task<bool> enabledTask)
                                 {
-                                    var enabledTask = isEnabledAsync.Invoke(fm, new object[] { flagName }) as dynamic;
-                                    enabledTask?.Wait();
+                                    var isEnabled = await enabledTask.WaitAsync(linkedCts.Token).ConfigureAwait(false);
                                     fmFlags.Add(new
                                     {
                                         name = flagName,
-                                        enabled = (bool)enabledTask!.Result,
+                                        enabled = isEnabled,
                                         source = "Microsoft.FeatureManagement",
                                     });
                                 }
@@ -94,7 +94,7 @@ public static class FeatureFlagInspector
                 }
             }
         }
-        catch { /* FeatureManagement not referenced or not configured */ }
+        catch { /* FeatureManagement not referenced, timed out, or not configured */ }
 
         // Merge: registered flags take precedence, then FM-detected ones
         var registeredNames = flags.Select(f => f.Name).ToHashSet();
@@ -142,7 +142,7 @@ public static class FeatureFlagInspector
             };
         }
 
-        // Try Microsoft.FeatureManagement
+        // Try Microsoft.FeatureManagement with a bounded timeout
         try
         {
             var fmType = AppDomain.CurrentDomain.GetAssemblies()
@@ -155,14 +155,15 @@ public static class FeatureFlagInspector
                 if (fm != null)
                 {
                     var isEnabledAsync = fmType.GetMethod("IsEnabledAsync", new[] { typeof(string) });
-                    if (isEnabledAsync != null)
+                    if (isEnabledAsync?.Invoke(fm, new object[] { flag_name }) is Task<bool> task)
                     {
-                        var task = isEnabledAsync.Invoke(fm, new object[] { flag_name }) as dynamic;
-                        task?.Wait();
+                        using var timeoutCts = new CancellationTokenSource(FeatureFlagTimeout);
+                        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ToolExecutionContext.CurrentToken, timeoutCts.Token);
+                        var enabled = task.WaitAsync(linkedCts.Token).GetAwaiter().GetResult();
                         return new
                         {
                             flag_name,
-                            enabled = (bool)task!.Result,
+                            enabled,
                             source = "Microsoft.FeatureManagement",
                             evaluated_at = DateTimeOffset.UtcNow.ToString("o"),
                         };

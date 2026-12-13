@@ -49,6 +49,7 @@ public class DebugEngine
 
         // Mutating tools stay hidden and refused unless the operator opted in.
         GlobalRegistry.SetAllowMutatingTools(_config.AllowMutatingTools);
+        GlobalRegistry.SetDefaultToolTimeoutSeconds(_config.ToolTimeoutSeconds);
         WarnIfUnauthenticated(_config);
 
         _compressor = new ContextCompressor(_llm, _config.LLM.ContextWindowTokens, 3);
@@ -79,14 +80,14 @@ public class DebugEngine
     /// <summary>
     /// Process a user message with streaming output via callback.
     /// </summary>
-    public async Task ChatAsync(string userMessage, string sessionId, ChatCallback callback)
+    public async Task ChatAsync(string userMessage, string sessionId, ChatCallback callback, CancellationToken cancellationToken = default)
     {
         try
         {
             var session = GetOrCreateSession(sessionId);
             session.AddMessage(ChatMessage.User(userMessage));
 
-            await RunToolLoop(session, callback);
+            await RunToolLoop(session, callback, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception e)
         {
@@ -164,7 +165,7 @@ public class DebugEngine
             session.Clear();
     }
 
-    private async Task RunToolLoop(ChatSession session, ChatCallback callback)
+    private async Task RunToolLoop(ChatSession session, ChatCallback callback, CancellationToken cancellationToken)
     {
         int maxRounds = _config.LLM.MaxToolRounds;
         var systemPrompt = SystemPrompt;
@@ -238,35 +239,9 @@ public class DebugEngine
             // LLM wants tools
             session.AddMessage(ChatMessage.Assistant(contentBuilder.ToString(), toolCalls));
 
-            // Execute each tool call
-            foreach (var tc in toolCalls)
-            {
-                var toolName = tc.Name ?? "";
-                var arguments = tc.Arguments ?? "";
-
-                callback.OnToolStart?.Invoke(toolName);
-
-                try
-                {
-                    var args = string.IsNullOrEmpty(arguments)
-                        ? new Dictionary<string, object>()
-                        : JsonSerializer.Deserialize<Dictionary<string, object>>(arguments) ?? new();
-                    var result = _tools.Execute(toolName, args);
-                    var jsonResult = SecretMasker.RedactJson(JsonSerializer.Serialize(result));
-                    // Truncate very long results
-                    if (jsonResult.Length > 8000)
-                        jsonResult = jsonResult.Substring(0, 8000) + $"\n... (truncated, total {jsonResult.Length} chars)";
-
-                    callback.OnToolResult?.Invoke(toolName, jsonResult);
-                    session.AddMessage(ChatMessage.Tool(tc.Id, jsonResult));
-                }
-                catch (Exception e)
-                {
-                    var errorResult = JsonSerializer.Serialize(new { error = SecretMasker.RedactString(e.Message) });
-                    callback.OnToolResult?.Invoke(toolName, errorResult);
-                    session.AddMessage(ChatMessage.Tool(tc.Id, errorResult));
-                }
-            }
+            // Execute tool calls: contiguous read-only calls run concurrently (max 4, call order
+            // preserved); mutating calls run strictly serially.
+            await ExecuteToolCallsAsync(toolCalls, session, callback, cancellationToken).ConfigureAwait(false);
         }
 
         // Reached max rounds — force final summary with tool_choice=none
@@ -297,6 +272,115 @@ public class DebugEngine
                 callback.OnComplete?.Invoke();
             }
         );
+    }
+
+    private async Task ExecuteToolCallsAsync(
+        List<ToolCallResult> toolCalls,
+        ChatSession session,
+        ChatCallback callback,
+        CancellationToken cancellationToken)
+    {
+        var prepared = new List<(ToolCallResult Call, string Name, Dictionary<string, object>? Args, string? ParseError, bool Mutating)>(toolCalls.Count);
+        foreach (var tc in toolCalls)
+        {
+            var toolName = tc.Name ?? "";
+            var arguments = tc.Arguments ?? "";
+            try
+            {
+                var args = string.IsNullOrEmpty(arguments)
+                    ? new Dictionary<string, object>()
+                    : JsonSerializer.Deserialize<Dictionary<string, object>>(arguments) ?? new();
+                prepared.Add((tc, toolName, args, null, _tools.IsMutatingCall(toolName, args)));
+            }
+            catch (Exception e)
+            {
+                prepared.Add((tc, toolName, null, e.Message, false));
+            }
+        }
+
+        var idx = 0;
+        while (idx < prepared.Count)
+        {
+            if (prepared[idx].Mutating)
+            {
+                var item = prepared[idx++];
+                callback.OnToolStart?.Invoke(item.Name);
+                var jsonResult = await ExecutePreparedToolAsync(item.Name, item.Args, item.ParseError, cancellationToken).ConfigureAwait(false);
+                callback.OnToolResult?.Invoke(item.Name, jsonResult);
+                session.AddMessage(ChatMessage.Tool(item.Call.Id, jsonResult));
+                continue;
+            }
+
+            // Collect contiguous read-only calls.
+            var start = idx;
+            while (idx < prepared.Count && !prepared[idx].Mutating)
+                idx++;
+            var count = idx - start;
+
+            for (var i = 0; i < count; i++)
+                callback.OnToolStart?.Invoke(prepared[start + i].Name);
+
+            var results = new string[count];
+            if (count == 1)
+            {
+                var single = prepared[start];
+                results[0] = await ExecutePreparedToolAsync(single.Name, single.Args, single.ParseError, cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                using var gate = new SemaphoreSlim(ToolRegistry.MaxConcurrentReadOnlyCalls, ToolRegistry.MaxConcurrentReadOnlyCalls);
+                var tasks = new Task[count];
+                for (var i = 0; i < count; i++)
+                {
+                    var offset = i;
+                    var item = prepared[start + offset];
+                    tasks[offset] = Task.Run(async () =>
+                    {
+                        await gate.WaitAsync().ConfigureAwait(false);
+                        try
+                        {
+                            results[offset] = await ExecutePreparedToolAsync(item.Name, item.Args, item.ParseError, cancellationToken).ConfigureAwait(false);
+                        }
+                        finally
+                        {
+                            gate.Release();
+                        }
+                    });
+                }
+                await Task.WhenAll(tasks).ConfigureAwait(false);
+            }
+
+            for (var i = 0; i < count; i++)
+            {
+                var item = prepared[start + i];
+                callback.OnToolResult?.Invoke(item.Name, results[i]);
+                session.AddMessage(ChatMessage.Tool(item.Call.Id, results[i]));
+            }
+        }
+    }
+
+    private async Task<string> ExecutePreparedToolAsync(
+        string toolName,
+        Dictionary<string, object>? args,
+        string? parseError,
+        CancellationToken cancellationToken)
+    {
+        if (parseError != null)
+            return JsonSerializer.Serialize(new { error = SecretMasker.RedactString(parseError) });
+
+        try
+        {
+            var result = await _tools.ExecuteAsync(toolName, args ?? new Dictionary<string, object>(), cancellationToken).ConfigureAwait(false);
+            var jsonResult = SecretMasker.RedactJson(JsonSerializer.Serialize(result));
+            // Truncate very long results
+            if (jsonResult.Length > 8000)
+                jsonResult = jsonResult.Substring(0, 8000) + $"\n... (truncated, total {jsonResult.Length} chars)";
+            return jsonResult;
+        }
+        catch (Exception e)
+        {
+            return JsonSerializer.Serialize(new { error = SecretMasker.RedactString(e.Message) });
+        }
     }
 
     // Internal so tests can check prompt caching, stability, and offered-tool alignment.

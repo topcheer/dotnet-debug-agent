@@ -134,8 +134,11 @@ public static class EfCoreInspector
         };
     }
 
-    [DebugTool("get_db_migrations", "List applied and pending database migrations for all DbContexts")]
-    public static object GetDbMigrations()
+    /// <summary>Per-query timeout for EF Core migration inspection.</summary>
+    internal static TimeSpan DbQueryTimeout = TimeSpan.FromSeconds(10);
+
+    [DebugTool("get_db_migrations", "List applied and pending database migrations for all DbContexts (10s timeout per query)")]
+    public static async Task<object> GetDbMigrations()
     {
         if (AgentContext.Services == null)
             return new { error = "Service provider not available" };
@@ -167,15 +170,11 @@ public static class EfCoreInspector
                 var dbFacade = dbProperty?.GetValue(ctx);
                 if (dbFacade == null) continue;
 
-                // GetAppliedMigrationsAsync
-                var appliedMethod = dbFacade.GetType().GetMethod("GetAppliedMigrationsAsync");
-                var appliedTask = appliedMethod?.Invoke(dbFacade, null) as Task<System.Collections.Generic.IEnumerable<string>>;
-                var applied = appliedTask != null ? appliedTask.Result.ToList() : new List<string>();
+                using var timeoutCts = new CancellationTokenSource(DbQueryTimeout);
+                using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ToolExecutionContext.CurrentToken, timeoutCts.Token);
 
-                // GetPendingMigrationsAsync
-                var pendingMethod = dbFacade.GetType().GetMethod("GetPendingMigrationsAsync");
-                var pendingTask = pendingMethod?.Invoke(dbFacade, null) as Task<System.Collections.Generic.IEnumerable<string>>;
-                var pending = pendingTask != null ? pendingTask.Result.ToList() : new List<string>();
+                var applied = await InvokeMigrationListAsync(dbFacade, "GetAppliedMigrationsAsync", linkedCts.Token).ConfigureAwait(false);
+                var pending = await InvokeMigrationListAsync(dbFacade, "GetPendingMigrationsAsync", linkedCts.Token).ConfigureAwait(false);
 
                 results.Add(new
                 {
@@ -186,6 +185,10 @@ public static class EfCoreInspector
                     pending_count = pending.Count,
                 });
             }
+            catch (OperationCanceledException)
+            {
+                results.Add(new { context = ctxType.Name, error = $"migration query timed out after {(int)Math.Ceiling(DbQueryTimeout.TotalSeconds)}s" });
+            }
             catch (Exception ex)
             {
                 results.Add(new { context = ctxType.Name, error = ex.InnerException?.Message ?? ex.Message });
@@ -193,6 +196,35 @@ public static class EfCoreInspector
         }
 
         return new { contexts = results };
+    }
+
+    private static async Task<List<string>> InvokeMigrationListAsync(object dbFacade, string methodName, CancellationToken ct)
+    {
+        var type = dbFacade.GetType();
+        var methodWithCt = type.GetMethod(methodName, new[] { typeof(CancellationToken) });
+        Task<IEnumerable<string>>? task = null;
+        if (methodWithCt != null)
+        {
+            task = methodWithCt.Invoke(dbFacade, new object[] { ct }) as Task<IEnumerable<string>>;
+        }
+        else
+        {
+            var methodNoArgs = type.GetMethod(methodName, Type.EmptyTypes);
+            if (methodNoArgs != null)
+                task = methodNoArgs.Invoke(dbFacade, null) as Task<IEnumerable<string>>;
+        }
+
+        if (task == null) return new List<string>();
+        try
+        {
+            var items = await task.WaitAsync(ct).ConfigureAwait(false);
+            return items.ToList();
+        }
+        catch
+        {
+            _ = task.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+            throw;
+        }
     }
 
     [DebugTool("get_db_connection_stats", "Get database connection statistics for DbContexts")]

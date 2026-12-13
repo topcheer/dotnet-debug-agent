@@ -39,7 +39,9 @@ public static class EndpointTestingInspector
     public const string ErrTargetRejected =
         "endpoint target rejected: only loopback hosts or hosts in DEBUG_AGENT_ENDPOINT_ALLOWED_HOSTS are allowed";
 
-    internal static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(15);
+    internal static TimeSpan RequestTimeout = TimeSpan.FromSeconds(10);
+    internal static TimeSpan BatchTotalBudget = TimeSpan.FromSeconds(25);
+    internal const int MaxBatchTests = 20;
     internal const int MaxResponseBodyBytes = 1024 * 1024; // 1 MiB cap on response body reads
 
     private static readonly SocketsHttpHandler _handler = new()
@@ -50,7 +52,8 @@ public static class EndpointTestingInspector
 
     private static readonly HttpClient _client = new(_handler)
     {
-        Timeout = RequestTimeout,
+        // Per-request timeout is enforced via a linked CancellationTokenSource on each call.
+        Timeout = Timeout.InfiniteTimeSpan,
     };
 
     private static string GetBaseUrl()
@@ -150,12 +153,16 @@ public static class EndpointTestingInspector
         return (encoding.GetString(ms.GetBuffer(), 0, (int)ms.Length), capExceeded);
     }
 
-    [DebugTool("test_endpoint", "Make an HTTP request to the app's own endpoint. Returns status, headers, body, duration_ms.")]
-    public static async Task<object> TestEndpoint(
+    [DebugTool("test_endpoint", "Make an HTTP request to the app's own endpoint (5s connect, 10s read/total timeout). Returns status, headers, body, duration_ms.")]
+    public static Task<object> TestEndpoint(
         [ToolParam("HTTP method (GET, POST, PUT, DELETE, PATCH); empty = GET", Required = false)] string method,
         [ToolParam("Request path (e.g. /api/orders); must be relative")] string path,
         [ToolParam("JSON string of request headers, e.g. {\"Authorization\":\"Bearer xxx\"}")] string headers = "",
-        [ToolParam("Request body (string)")] string body = "")
+        [ToolParam("Request body (string)")] string body = "") =>
+        TestEndpointCoreAsync(method, path, headers, body, RequestTimeout, ToolExecutionContext.CurrentToken);
+
+    private static async Task<object> TestEndpointCoreAsync(
+        string method, string path, string headers, string body, TimeSpan timeout, CancellationToken parentToken)
     {
         // A missing or blank method means GET (a default parameter arrives as null here).
         method = string.IsNullOrEmpty(method) ? "GET" : method.Trim().ToUpperInvariant();
@@ -214,9 +221,10 @@ public static class EndpointTestingInspector
                 req.Content = new StringContent(body, Encoding.UTF8, contentType);
             }
 
-            using var cts = new CancellationTokenSource(RequestTimeout);
-            using var resp = await _client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token);
-            var (respBody, bodyCapExceeded) = await ReadBodyLimitedAsync(resp.Content, MaxResponseBodyBytes, cts.Token);
+            using var timeoutCts = new CancellationTokenSource(timeout);
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(parentToken, timeoutCts.Token);
+            using var resp = await _client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, linkedCts.Token).ConfigureAwait(false);
+            var (respBody, bodyCapExceeded) = await ReadBodyLimitedAsync(resp.Content, MaxResponseBodyBytes, linkedCts.Token).ConfigureAwait(false);
             sw.Stop();
 
             var respHeaders = resp.Headers
@@ -249,7 +257,7 @@ public static class EndpointTestingInspector
             {
                 url = SecretMasker.RedactString(url),
                 method,
-                error = $"Request timed out after {(int)RequestTimeout.TotalSeconds}s",
+                error = $"Request timed out after {Math.Max(1, (int)Math.Ceiling(timeout.TotalSeconds))}s",
                 duration_ms = Math.Round(sw.Elapsed.TotalMilliseconds, 2),
             };
         }
@@ -282,23 +290,43 @@ public static class EndpointTestingInspector
     private const string TestsRequired = "tests is required: pass a JSON array of tests, "
         + "e.g. [{\"method\":\"GET\",\"path\":\"/api/orders\",\"expected_status\":200}]";
 
-    [DebugTool("batch_test_endpoints", "Run multiple endpoint tests with expected_status assertions. Pass tests as a JSON array.")]
+    [DebugTool("batch_test_endpoints", "Run multiple endpoint tests with expected_status assertions (max 20 tests, 25s total budget). Pass tests as a JSON array.")]
     public static async Task<object> BatchTestEndpoints(
-        [ToolParam("JSON array of tests: [{\"method\":\"GET\",\"path\":\"/api/orders\",\"expected_status\":200}]")] string tests)
+        [ToolParam("JSON array of tests (max 20): [{\"method\":\"GET\",\"path\":\"/api/orders\",\"expected_status\":200}]")] string tests)
     {
         if (string.IsNullOrWhiteSpace(tests))
             return new { error = TestsRequired };
 
         var testList = new List<object>();
+        var truncated = false;
+        var budgetExceeded = false;
+        var batchStopwatch = Stopwatch.StartNew();
+        using var batchBudgetCts = new CancellationTokenSource(BatchTotalBudget);
+        using var batchLinkedCts = CancellationTokenSource.CreateLinkedTokenSource(ToolExecutionContext.CurrentToken, batchBudgetCts.Token);
+
         try
         {
             var parsed = JsonSerializer.Deserialize<JsonElement[]>(tests);
             if (parsed == null)
                 return new { error = "Failed to parse tests JSON" };
 
-            foreach (var t in parsed)
+            var toRun = parsed;
+            if (parsed.Length > MaxBatchTests)
+            {
+                toRun = parsed[..MaxBatchTests];
+                truncated = true;
+            }
+
+            foreach (var t in toRun)
             {
                 int i = testList.Count;
+                if (batchLinkedCts.IsCancellationRequested || batchStopwatch.Elapsed >= BatchTotalBudget)
+                {
+                    budgetExceeded = true;
+                    testList.Add(new { index = i, error = "batch time budget exceeded", passed = false });
+                    continue;
+                }
+
                 if (t.ValueKind != JsonValueKind.Object)
                 {
                     testList.Add(new { index = i, error = "each test must be an object with at least a \"path\"", passed = false });
@@ -336,7 +364,15 @@ public static class EndpointTestingInspector
                 var headers = t.TryGetProperty("headers", out var h) ? h.GetRawText() : "";
                 var body = t.TryGetProperty("body", out var b) ? b.GetRawText() : "";
 
-                var result = await TestEndpoint(method, path, headers, body);
+                var remaining = BatchTotalBudget - batchStopwatch.Elapsed;
+                if (remaining <= TimeSpan.Zero)
+                {
+                    budgetExceeded = true;
+                    testList.Add(new { index = i, method, path, error = "batch time budget exceeded", passed = false });
+                    continue;
+                }
+                var itemTimeout = remaining < RequestTimeout ? remaining : RequestTimeout;
+                var result = await TestEndpointCoreAsync(method, path, headers, body, itemTimeout, batchLinkedCts.Token).ConfigureAwait(false);
 
                 int actualStatus = 0;
                 try
@@ -372,14 +408,22 @@ public static class EndpointTestingInspector
             return p == true;
         });
 
-        return new
+        var response = new Dictionary<string, object>
         {
-            total,
-            passed = passedCount,
-            failed = total - passedCount,
-            pass_rate = total > 0 ? $"{passedCount * 100.0 / total:F1}%" : "0%",
-            results = testList,
+            ["total"] = total,
+            ["passed"] = passedCount,
+            ["failed"] = total - passedCount,
+            ["pass_rate"] = total > 0 ? $"{passedCount * 100.0 / total:F1}%" : "0%",
+            ["results"] = testList,
         };
+        if (truncated)
+        {
+            response["truncated"] = true;
+            response["max_tests"] = MaxBatchTests;
+        }
+        if (budgetExceeded)
+            response["budget_exceeded"] = true;
+        return response;
     }
 
     [DebugTool("get_endpoint_coverage", "Compare registered endpoints vs tested endpoints")]

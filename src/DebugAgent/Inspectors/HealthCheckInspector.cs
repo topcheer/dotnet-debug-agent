@@ -1,14 +1,18 @@
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
+using Microsoft.Extensions.Options;
 
 namespace DebugAgents;
 
 /// <summary>
-/// Health check inspector — runs registered health checks and lists them.
+/// Health check inspector — runs registered health checks with a timeout and lists them without executing.
 /// </summary>
 public static class HealthCheckInspector
 {
-    [DebugTool("get_health_status", "Run all registered health checks and return the overall status with per-component details")]
+    /// <summary>Upper bound for executing registered health checks in <see cref="GetHealthStatus"/>.</summary>
+    internal static TimeSpan HealthCheckTimeout = TimeSpan.FromSeconds(10);
+
+    [DebugTool("get_health_status", "Run all registered health checks (10s timeout) and return the overall status with per-component details")]
     public static async Task<object> GetHealthStatus()
     {
         if (AgentContext.Services == null)
@@ -18,7 +22,30 @@ public static class HealthCheckInspector
         if (healthService == null)
             return new { error = "HealthCheckService not registered. Add: builder.Services.AddHealthChecks()" };
 
-        var report = await healthService.CheckHealthAsync();
+        var timeout = HealthCheckTimeout;
+        using var timeoutCts = new CancellationTokenSource(timeout);
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ToolExecutionContext.CurrentToken, timeoutCts.Token);
+
+        var checkTask = healthService.CheckHealthAsync(linkedCts.Token);
+        var delayTask = Task.Delay(Timeout.InfiniteTimeSpan, linkedCts.Token);
+        var completed = await Task.WhenAny(checkTask, delayTask).ConfigureAwait(false);
+        if (completed != checkTask)
+        {
+            _ = checkTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+            if (timeoutCts.IsCancellationRequested)
+                return new { error = $"health checks timed out after {Math.Max(1, (int)Math.Ceiling(timeout.TotalSeconds))}s" };
+            return new { error = "health checks cancelled" };
+        }
+
+        HealthReport report;
+        try
+        {
+            report = await checkTask.ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested)
+        {
+            return new { error = $"health checks timed out after {Math.Max(1, (int)Math.Ceiling(timeout.TotalSeconds))}s" };
+        }
 
         var entries = report.Entries.Select(e => new
         {
@@ -51,31 +78,23 @@ public static class HealthCheckInspector
         if (healthService == null)
             return new { error = "HealthCheckService not registered" };
 
-        // We still need to call CheckHealthAsync to enumerate registrations,
-        // but we can filter to only get names without running them deeply.
-        var registrations = AgentContext.Services.GetServices<HealthCheckRegistration>();
+        // Read registrations directly from HealthCheckServiceOptions (and any direct DI registrations);
+        // never execute CheckHealthAsync from a tool documented as not executing checks.
+        var optionsRegistrations = AgentContext.Services
+            .GetService<IOptions<HealthCheckServiceOptions>>()
+            ?.Value.Registrations;
 
-        if (registrations.Any())
+        var registrations = optionsRegistrations != null && optionsRegistrations.Count > 0
+            ? optionsRegistrations
+            : AgentContext.Services.GetServices<HealthCheckRegistration>().ToList();
+
+        var checks = registrations.Select(r => new
         {
-            var checks = registrations.Select(r => new
-            {
-                name = r.Name,
-                failure_status = r.FailureStatus.ToString(),
-                tags = r.Tags.ToList(),
-            }).ToList();
-
-            return new { total = checks.Count, health_checks = checks };
-        }
-
-        // Fallback: enumerate from the report
-        var report = healthService.CheckHealthAsync().GetAwaiter().GetResult();
-        var entries = report.Entries.Select(e => new
-        {
-            name = e.Key,
-            status = e.Value.Status.ToString(),
-            tags = e.Value.Tags.ToList(),
+            name = r.Name,
+            failure_status = r.FailureStatus.ToString(),
+            tags = r.Tags.ToList(),
         }).ToList();
 
-        return new { total = entries.Count, health_checks = entries };
+        return new { total = checks.Count, health_checks = checks };
     }
 }

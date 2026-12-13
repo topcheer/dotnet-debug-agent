@@ -42,7 +42,7 @@ public static class MemoryLeakInspector
     private const int MaxSnapshots = 20;
     private static int _snapshotCounter;
 
-    [DebugTool("take_heap_snapshot", "Record current heap state: GC memory, generation sizes, object counts by type. Returns snapshot ID.")]
+    [DebugTool("take_heap_snapshot", "Record current heap state: GC memory, generation sizes, object counts by type. Returns snapshot ID.", TimeoutSeconds = 120)]
     public static object TakeHeapSnapshot()
     {
         try

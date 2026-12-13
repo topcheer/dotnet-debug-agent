@@ -506,6 +506,7 @@ Every setting can also be set with an environment variable, which always overrid
 | `DEBUG_AGENT__RATE_LIMIT` / `DEBUG_AGENT_RATE_LIMIT` | `60` | `POST /agent/api/chat` requests per client IP per minute (429 beyond); `0` = unlimited |
 | `DEBUG_AGENT__TRUSTED_PROXIES` / `DEBUG_AGENT_TRUSTED_PROXIES` | *(empty = loopback & private networks)* | Comma- or semicolon-separated IP addresses or CIDRs of additional trusted reverse proxies for `X-Forwarded-For` client IP resolution (`DebugAgent:TrustedProxies` in `appsettings.json`). When deployed behind a public reverse proxy, you must add its IP/CIDR here — otherwise `X-Forwarded-For` is ignored and all clients are counted as the proxy's address, sharing a single rate-limit budget |
 | `DEBUG_AGENT__ALLOW_MUTATING_TOOLS` / `DEBUG_AGENT_ALLOW_MUTATING_TOOLS` | `false` | Opt in to tools with side effects: `trigger_gc`, `set_log_level`, `clear_cache`, and non-GET/HEAD/OPTIONS requests through `test_endpoint` / `batch_test_endpoints` |
+| `DEBUG_AGENT__TOOL_TIMEOUT_SECONDS` / `DEBUG_AGENT_TOOL_TIMEOUT_SECONDS` | `30` | Default per-tool timeout in seconds (`DebugAgent:ToolTimeoutSeconds` in `appsettings.json`; values `<= 0` fall back to `30`). Tools that exceed their limit return `{"error": "tool '<name>' timed out after <N> seconds"}` |
 | `DEBUG_AGENT__ENDPOINT_ALLOWED_HOSTS` / `DEBUG_AGENT_ENDPOINT_ALLOWED_HOSTS` | *(empty)* | Comma-separated extra hosts `test_endpoint` / `batch_test_endpoints` may target (exact host match, case-insensitive). The final URL is always checked: `http`/`https` only, no `user:password@`, and loopback or a listed host. Redirects are not followed |
 | `DEBUG_AGENT__METRICS_INTERVAL_SECONDS` / `DEBUG_AGENT_METRICS_INTERVAL_SECONDS` | `10` | Seconds between flight-recorder samples (`get_metric_trends` / `get_metric_history`); `0` disables sampling and both tools then answer with an error; any other value outside 1..3600 falls back to `10`. The last 720 samples are kept regardless |
 | `LLM_BASE_URL` | `https://open.bigmodel.cn/api/coding/paas/v4` | LLM endpoint |
@@ -513,6 +514,13 @@ Every setting can also be set with an environment variable, which always overrid
 | `LLM_MODEL` | `glm-5.2` | Model name |
 | `LLM_MAX_TOOL_ROUNDS` | `25` | Max tool-calling rounds |
 | `LLM_CONTEXT_WINDOW_TOKENS` | `100000` | Context window size |
+
+### Tool timeouts, parameter caps, and concurrency
+
+- **Registry backstop**: Every tool call runs with a linked `CancellationToken` and a default **30s** deadline (`DEBUG_AGENT_TOOL_TIMEOUT_SECONDS` / `DebugAgent:ToolTimeoutSeconds`). Tools may declare a per-tool limit (e.g., `take_heap_snapshot` = **120s**). In-flight executions are bounded (max **32** concurrent slots) so uncancellable or hung tools cannot exhaust threads or accumulate unbounded tasks.
+- **In-tool I/O limits**: `test_endpoint` uses a **5s** connect timeout and **10s** read/total timeout; `batch_test_endpoints` caps at **20** tests and a **25s** total budget; `get_health_status`, `get_db_migrations`, and `get_redis_info` enforce a **10s** timeout; `get_dns_info` and `Microsoft.FeatureManagement` calls enforce a **5s** timeout; `get_handle_limit` (`ulimit`) and `get_tcp_connection_states` (`netstat`) enforce a **2s** subprocess timeout and kill the process tree on expiry. `get_registered_health_checks` inspects `HealthCheckServiceOptions` registrations only and never executes checks.
+- **Clamped parameters & cooldowns**: `start_cpu_profile` clamps `duration_seconds` to **1–120s**; `get_top_functions` clamps `limit` to **1–100**; `get_tcp_connection_states` clamps `limit` to **1–100**; `get_recent_logs`, `search_logs`, and `get_active_requests` clamp `limit` to **1–200**; `get_leak_candidates` clamps `min_snapshots` to **2–20**; `trigger_gc` enforces a **10s** cooldown between calls.
+- **Concurrency**: When the model returns multiple tool calls in one turn, contiguous read-only calls run concurrently (max **4** at once) with results returned in original call order; mutating calls run strictly serially.
 
 ### Secret redaction
 

@@ -1,8 +1,34 @@
+using System.Globalization;
 using System.Reflection;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
 namespace DebugAgents;
+
+/// <summary>
+/// Ambient cancellation token for the currently executing tool call. Automatically populated
+/// by <see cref="ToolRegistry.ExecuteAsync"/> for every tool (sync or async) so inspectors can
+/// observe cancellation without exposing a token parameter in the LLM JSON schema.
+/// </summary>
+public static class ToolExecutionContext
+{
+    private static readonly AsyncLocal<CancellationToken> _current = new();
+
+    /// <summary>Cancellation token for the active tool call, or <see cref="CancellationToken.None"/> outside a tool.</summary>
+    public static CancellationToken CurrentToken => _current.Value;
+
+    internal static IDisposable Push(CancellationToken token)
+    {
+        var previous = _current.Value;
+        _current.Value = token;
+        return new Scope(previous);
+    }
+
+    private sealed class Scope(CancellationToken previous) : IDisposable
+    {
+        public void Dispose() => _current.Value = previous;
+    }
+}
 
 /// <summary>
 /// Marks a method as a debug tool discoverable by the agent.
@@ -20,6 +46,12 @@ public class DebugToolAttribute : Attribute
     /// DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true is set.
     /// </summary>
     public bool Mutating { get; set; }
+
+    /// <summary>
+    /// Optional per-tool timeout in seconds (0 = use registry default from
+    /// <c>DEBUG_AGENT_TOOL_TIMEOUT_SECONDS</c>, default 30s).
+    /// </summary>
+    public int TimeoutSeconds { get; set; }
 
     public DebugToolAttribute(string name, string description)
     {
@@ -47,10 +79,23 @@ public class ToolDefinition
     public string Name { get; set; } = "";
     public string Description { get; set; } = "";
     public Func<Dictionary<string, object>, object> Func { get; set; } = _ => new();
+
+    /// <summary>Optional delegate receiving the tool's <see cref="CancellationToken"/> directly.</summary>
+    public Func<Dictionary<string, object>, CancellationToken, object>? FuncWithToken { get; set; }
+
+    /// <summary>Optional async delegate receiving the tool's <see cref="CancellationToken"/> directly.</summary>
+    public Func<Dictionary<string, object>, CancellationToken, Task<object>>? AsyncFunc { get; set; }
+
     public bool IsAsync { get; set; }
 
     /// <summary>Tool changes state; gated behind <see cref="GlobalRegistry.MutatingToolsAllowed"/>.</summary>
     public bool Mutating { get; set; }
+
+    /// <summary>Optional per-tool timeout in seconds (0 = use registry default).</summary>
+    public int TimeoutSeconds { get; set; }
+
+    // Sub-second override for deterministic unit tests.
+    internal TimeSpan? TimeoutOverride { get; set; }
 
     public Dictionary<string, ToolParamInfo> Params { get; set; } = new();
 }
@@ -71,6 +116,10 @@ public class ToolRegistry
     // The global instance is shared by every engine and host; discovery re-registers all
     // tools on each engine construction, so writes and enumerations are serialised. An
     // unguarded Dictionary mutated while being enumerated yields null entries.
+    public const int DefaultToolTimeoutSeconds = 30;
+    public const int DefaultMaxInFlight = 32;
+    public const int MaxConcurrentReadOnlyCalls = 4;
+
     private readonly object _gate = new();
     private readonly Dictionary<string, ToolDefinition> _tools = new();
     private readonly HashSet<Assembly> _discovered = new();
@@ -78,6 +127,19 @@ public class ToolRegistry
     private List<object>? _cachedSchemas;
     private long _cachedSchemasVersion = -1;
     private bool _cachedSchemasAllowMutating;
+    private int _maxInFlight = DefaultMaxInFlight;
+    private int _inFlightCount;
+
+    // Optional per-instance default timeout override (used by tests for sub-second deadlines).
+    internal TimeSpan? DefaultTimeoutOverride { get; set; }
+
+    internal int MaxInFlight
+    {
+        get => Volatile.Read(ref _maxInFlight);
+        set => Volatile.Write(ref _maxInFlight, Math.Max(1, value));
+    }
+
+    internal int InFlightCount => Volatile.Read(ref _inFlightCount);
 
     /// <summary>
     /// Snapshot key that changes whenever tools are added/updated or the mutating-tools gate flips.
@@ -162,9 +224,107 @@ public class ToolRegistry
         }
     }
 
-    public object Execute(string name, Dictionary<string, object> args)
+    public static string FormatTimeoutError(string name, TimeSpan limit)
     {
-        if (!_tools.TryGetValue(name, out var tool))
+        var secs = limit.TotalSeconds;
+        var num = Math.Abs(secs - Math.Round(secs)) < 1e-6
+            ? ((long)Math.Round(secs)).ToString(CultureInfo.InvariantCulture)
+            : secs.ToString("0.###", CultureInfo.InvariantCulture);
+        return $"tool '{name}' timed out after {num} seconds";
+    }
+
+    /// <summary>Resolves the effective timeout for <paramref name="tool"/>.</summary>
+    public TimeSpan EffectiveTimeout(ToolDefinition tool)
+    {
+        if (tool.TimeoutOverride.HasValue && tool.TimeoutOverride.Value > TimeSpan.Zero)
+            return tool.TimeoutOverride.Value;
+        if (tool.TimeoutSeconds > 0)
+            return TimeSpan.FromSeconds(tool.TimeoutSeconds);
+        if (DefaultTimeoutOverride.HasValue && DefaultTimeoutOverride.Value > TimeSpan.Zero)
+            return DefaultTimeoutOverride.Value;
+        return TimeSpan.FromSeconds(GlobalRegistry.DefaultToolTimeoutSeconds);
+    }
+
+    /// <summary>
+    /// Reports whether invoking <paramref name="name"/> with <paramref name="args"/> should be
+    /// treated as mutating (and therefore run serially): tools marked <see cref="ToolDefinition.Mutating"/>,
+    /// plus <c>test_endpoint</c> / <c>batch_test_endpoints</c> calls carrying non-safe HTTP methods.
+    /// </summary>
+    public bool IsMutatingCall(string name, Dictionary<string, object>? args = null)
+    {
+        ToolDefinition? tool;
+        lock (_gate) _tools.TryGetValue(name, out tool);
+        if (tool == null) return false;
+        if (tool.Mutating) return true;
+
+        if (string.Equals(name, "test_endpoint", StringComparison.Ordinal))
+        {
+            var method = args != null && args.TryGetValue("method", out var m)
+                ? ConvertValue(m, typeof(string))?.ToString()
+                : "";
+            return !GlobalRegistry.IsSafeHttpMethod(method);
+        }
+
+        if (string.Equals(name, "batch_test_endpoints", StringComparison.Ordinal)
+            && args != null && args.TryGetValue("tests", out var rawTests))
+        {
+            var testsJson = ConvertValue(rawTests, typeof(string))?.ToString();
+            if (!string.IsNullOrWhiteSpace(testsJson))
+            {
+                try
+                {
+                    using var doc = JsonDocument.Parse(testsJson);
+                    if (doc.RootElement.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var item in doc.RootElement.EnumerateArray())
+                        {
+                            if (item.ValueKind == JsonValueKind.Object
+                                && item.TryGetProperty("method", out var mp)
+                                && mp.ValueKind == JsonValueKind.String
+                                && !GlobalRegistry.IsSafeHttpMethod(mp.GetString()))
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                catch { /* malformed JSON will be handled by the tool itself */ }
+            }
+        }
+
+        return false;
+    }
+
+    private bool TryAcquireSlot()
+    {
+        while (true)
+        {
+            var current = Volatile.Read(ref _inFlightCount);
+            var max = Volatile.Read(ref _maxInFlight);
+            if (current >= max) return false;
+            if (Interlocked.CompareExchange(ref _inFlightCount, current + 1, current) == current)
+                return true;
+        }
+    }
+
+    private void ReleaseSlot() => Interlocked.Decrement(ref _inFlightCount);
+
+    public object Execute(string name, Dictionary<string, object> args) =>
+        ExecuteAsync(name, args, CancellationToken.None).GetAwaiter().GetResult();
+
+    /// <summary>
+    /// Executes a registered tool asynchronously with the registry-wide timeout backstop,
+    /// linked <see cref="CancellationToken"/> propagation, and bounded in-flight concurrency.
+    /// Once the registry's own deadline fires, the returned error is always the standardized
+    /// timeout error regardless of how the tool reacts to cancellation afterwards; a caller-initiated
+    /// cancellation before the deadline preserves the tool's own result or error.
+    /// </summary>
+    public async Task<object> ExecuteAsync(string name, Dictionary<string, object> args, CancellationToken cancellationToken = default)
+    {
+        ToolDefinition? tool;
+        lock (_gate) _tools.TryGetValue(name, out tool);
+
+        if (tool == null)
             return new { error = $"Unknown tool: {name}" };
         if (tool.Mutating && !GlobalRegistry.MutatingToolsAllowed)
             return new { error = name + " is " + GlobalRegistry.ErrMutatingDisabled };
@@ -179,24 +339,87 @@ public class ToolRegistry
         if (missing.Count > 0)
             return new { error = RequiredError(missing) };
 
-        try
-        {
-            var result = tool.Func(args);
+        if (!TryAcquireSlot())
+            return new { error = $"tool '{name}' rejected: too many tools already running ({MaxInFlight} in flight)" };
 
-            // Unwrap Task results for async tools
-            if (tool.IsAsync && result is Task task)
+        var limit = EffectiveTimeout(tool);
+        var deadlineCts = new CancellationTokenSource();
+        var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadlineCts.Token);
+        var tcs = new TaskCompletionSource<object>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        // Register deadline callback before arming the timer. When deadlineCts fires,
+        // deadlineCts.IsCancellationRequested flips true before linkedCts propagates cancellation,
+        // so both this callback and the worker completion path agree on the exact timeout error.
+        var deadlineReg = deadlineCts.Token.Register(() =>
+        {
+            tcs.TrySetResult(new { error = FormatTimeoutError(name, limit) });
+        });
+        deadlineCts.CancelAfter(limit);
+
+        var workerTask = Task.Run(async () =>
+        {
+            using var tokenScope = ToolExecutionContext.Push(linkedCts.Token);
+            try
             {
-                task.Wait();
-                var resultProp = task.GetType().GetProperty("Result");
-                return resultProp?.GetValue(task) ?? new { };
-            }
+                object? rawResult;
+                if (tool.AsyncFunc != null)
+                {
+                    rawResult = await tool.AsyncFunc(args, linkedCts.Token).ConfigureAwait(false);
+                }
+                else if (tool.FuncWithToken != null)
+                {
+                    rawResult = tool.FuncWithToken(args, linkedCts.Token);
+                    if (rawResult is Task task)
+                        rawResult = await UnwrapTaskAsync(task).ConfigureAwait(false);
+                }
+                else
+                {
+                    rawResult = tool.Func(args);
+                    if (rawResult is Task task)
+                        rawResult = await UnwrapTaskAsync(task).ConfigureAwait(false);
+                }
 
-            return result;
-        }
-        catch (Exception e)
+                if (deadlineCts.IsCancellationRequested)
+                    tcs.TrySetResult(new { error = FormatTimeoutError(name, limit) });
+                else
+                    tcs.TrySetResult(rawResult ?? new { });
+            }
+            catch (Exception e)
+            {
+                if (deadlineCts.IsCancellationRequested)
+                    tcs.TrySetResult(new { error = FormatTimeoutError(name, limit) });
+                else
+                    tcs.TrySetResult(new { error = SecretMasker.RedactString(Unwrap(e).Message) });
+            }
+            finally
+            {
+                ReleaseSlot();
+                deadlineReg.Dispose();
+                linkedCts.Dispose();
+                deadlineCts.Dispose();
+            }
+        });
+
+        // Observe any eventual fault on an abandoned worker task so TaskScheduler.UnobservedTaskException never fires.
+        _ = workerTask.ContinueWith(
+            static t => _ = t.Exception,
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+
+        return await tcs.Task.ConfigureAwait(false);
+    }
+
+    private static async Task<object> UnwrapTaskAsync(Task task)
+    {
+        await task.ConfigureAwait(false);
+        var taskType = task.GetType();
+        if (taskType.IsGenericType)
         {
-            return new { error = SecretMasker.RedactString(Unwrap(e).Message) };
+            var resultProp = taskType.GetProperty("Result");
+            return resultProp?.GetValue(task) ?? new { };
         }
+        return new { };
     }
 
     private static bool IsOmitted(Dictionary<string, object> args, string key) =>
@@ -247,8 +470,10 @@ public class ToolRegistry
                     if (attr == null) continue;
 
                     var parameters = new Dictionary<string, ToolParamInfo>();
-                    foreach (var p in method.GetParameters())
+                    var methodParams = method.GetParameters();
+                    foreach (var p in methodParams)
                     {
+                        if (p.ParameterType == typeof(CancellationToken)) continue;
                         var pAttr = p.GetCustomAttribute<ToolParamAttribute>();
                         parameters[p.Name ?? ""] = new ToolParamInfo
                         {
@@ -264,13 +489,14 @@ public class ToolRegistry
                     var methodRef = method;
                     var typeRef = type;
 
-                    // Create delegate - handles both static and instance methods, sync and async
-                    Func<Dictionary<string, object>, object> func = args =>
+                    // Create delegate - handles static/instance, sync/async, and optional CancellationToken parameter injection.
+                    Func<Dictionary<string, object>, CancellationToken, object> funcWithToken = (args, ct) =>
                     {
                         object? instance = methodRef.IsStatic ? null : Activator.CreateInstance(typeRef);
-                        var callArgs = methodRef.GetParameters()
-                            // An omitted parameter without a default value surfaces as DBNull; pass null instead.
-                            .Select(p => args.TryGetValue(p.Name ?? "", out var val) ? ConvertValue(val, p.ParameterType)
+                        var callArgs = methodParams
+                            .Select(p => p.ParameterType == typeof(CancellationToken)
+                                ? (object?)ct
+                                : args.TryGetValue(p.Name ?? "", out var val) ? ConvertValue(val, p.ParameterType)
                                 : p.DefaultValue is DBNull ? (p.ParameterType.IsValueType ? Activator.CreateInstance(p.ParameterType) : null)
                                 : p.DefaultValue)
                             .ToArray();
@@ -281,9 +507,11 @@ public class ToolRegistry
                     {
                         Name = attr.Name,
                         Description = attr.Description,
-                        Func = func,
+                        Func = args => funcWithToken(args, CancellationToken.None),
+                        FuncWithToken = funcWithToken,
                         IsAsync = isAsync,
                         Mutating = attr.Mutating,
+                        TimeoutSeconds = attr.TimeoutSeconds,
                         Params = parameters,
                     };
                 }
@@ -340,6 +568,7 @@ public static class GlobalRegistry
         "disabled: this tool changes state and mutating tools are off (set DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true)";
 
     private static int _allowMutating;
+    private static int _defaultToolTimeoutSeconds = ToolRegistry.DefaultToolTimeoutSeconds;
 
     public static ToolRegistry Instance { get; } = new();
 
@@ -348,6 +577,13 @@ public static class GlobalRegistry
 
     /// <summary>Whether mutating tools are currently enabled.</summary>
     public static bool MutatingToolsAllowed => Volatile.Read(ref _allowMutating) == 1;
+
+    /// <summary>Sets the default per-tool timeout in seconds (&lt;= 0 resets to 30).</summary>
+    public static void SetDefaultToolTimeoutSeconds(int seconds) =>
+        Volatile.Write(ref _defaultToolTimeoutSeconds, seconds > 0 ? seconds : ToolRegistry.DefaultToolTimeoutSeconds);
+
+    /// <summary>Default per-tool timeout in seconds when a tool does not declare its own limit.</summary>
+    public static int DefaultToolTimeoutSeconds => Volatile.Read(ref _defaultToolTimeoutSeconds);
 
     /// <summary>Reports whether an HTTP method is read-only (GET/HEAD/OPTIONS; empty means GET).</summary>
     public static bool IsSafeHttpMethod(string? method) => (method?.Trim() ?? "").ToUpperInvariant() switch

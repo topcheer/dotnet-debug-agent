@@ -54,6 +54,7 @@ public static class DebugAgentExtensions
             RuntimeToggle = AgentConfig.TryParseBool(section["RuntimeToggle"], out var runtimeToggle) && runtimeToggle,
             EnabledFile = Setting("EnabledFile") ?? "",
             AllowMutatingTools = AgentConfig.TryParseBool(section["AllowMutatingTools"], out var allowMutating) && allowMutating,
+            ToolTimeoutSeconds = AgentConfig.NormalizeToolTimeout(IntSetting("ToolTimeoutSeconds", ToolRegistry.DefaultToolTimeoutSeconds)),
             LLM = new LLMConfig
             {
                 BaseUrl = section["Llm:BaseUrl"] ?? "https://open.bigmodel.cn/api/coding/paas/v4",
@@ -169,44 +170,51 @@ public static class DebugAgentExtensions
             ctx.Response.Headers.CacheControl = "no-cache";
             ctx.Response.Headers.Connection = "keep-alive";
 
+            var sseGate = new object();
+            var sseChain = Task.CompletedTask;
+            void SendSse(string payload)
+            {
+                lock (sseGate)
+                {
+                    sseChain = sseChain.ContinueWith(
+                        async _ =>
+                        {
+                            try
+                            {
+                                await ctx.Response.WriteAsync(payload).ConfigureAwait(false);
+                                await ctx.Response.Body.FlushAsync().ConfigureAwait(false);
+                            }
+                            catch { /* client disconnected */ }
+                        },
+                        CancellationToken.None,
+                        TaskContinuationOptions.None,
+                        TaskScheduler.Default).Unwrap();
+                }
+            }
+
             var callback = new ChatCallback
             {
-                OnContent = async chunk =>
+                OnContent = chunk =>
                 {
                     // JSON-encode so newlines survive SSE transport
                     var encoded = JsonSerializer.Serialize(chunk);
-                    await ctx.Response.WriteAsync($"event: content\ndata: {encoded}\n\n");
-                    await ctx.Response.Body.FlushAsync();
+                    SendSse($"event: content\ndata: {encoded}\n\n");
                 },
-                OnToolStart = async toolName =>
-                {
-                    await ctx.Response.WriteAsync($"event: tool_start\ndata: {toolName}\n\n");
-                    await ctx.Response.Body.FlushAsync();
-                },
-                OnToolResult = async (toolName, result) =>
-                {
-                    await ctx.Response.WriteAsync($"event: tool_result\ndata: {toolName}: {result}\n\n");
-                    await ctx.Response.Body.FlushAsync();
-                },
-                OnContextCompressed = async (orig, comp, rounds) =>
+                OnToolStart = toolName => SendSse($"event: tool_start\ndata: {toolName}\n\n"),
+                OnToolResult = (toolName, result) => SendSse($"event: tool_result\ndata: {toolName}: {result}\n\n"),
+                OnContextCompressed = (orig, comp, rounds) =>
                 {
                     var msg = JsonSerializer.Serialize(new { originalTokens = orig, compressedTokens = comp, removedRounds = rounds });
-                    await ctx.Response.WriteAsync($"event: context_compressed\ndata: {msg}\n\n");
-                    await ctx.Response.Body.FlushAsync();
+                    SendSse($"event: context_compressed\ndata: {msg}\n\n");
                 },
-                OnError = async msg =>
-                {
-                    await ctx.Response.WriteAsync($"event: error\ndata: {msg}\n\n");
-                    await ctx.Response.Body.FlushAsync();
-                },
-                OnComplete = async () =>
-                {
-                    await ctx.Response.WriteAsync("event: done\ndata: \n\n");
-                    await ctx.Response.Body.FlushAsync();
-                },
+                OnError = msg => SendSse($"event: error\ndata: {msg}\n\n"),
+                OnComplete = () => SendSse("event: done\ndata: \n\n"),
             };
 
-            await engine.ChatAsync(message, sid, callback);
+            await engine.ChatAsync(message, sid, callback, ctx.RequestAborted);
+            Task drain;
+            lock (sseGate) drain = sseChain;
+            await drain;
         });
 
         // Clear conversation

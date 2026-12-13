@@ -30,8 +30,8 @@ public static class ResourceLimitsInspector
 
     [DebugTool("get_tcp_connection_states", "TCP sockets of the host by state (ESTABLISHED, CLOSE_WAIT, TIME_WAIT, ...) and the busiest remote endpoints; CLOSE_WAIT growth signals a connection leak")]
     public static object GetTcpConnectionStates(
-        [ToolParam("Max remote endpoints to return (default 10)", Required = false)] int limit = 10)
-        => CollectTcpStates(limit > 0 ? limit : 10);
+        [ToolParam("Max remote endpoints to return (default 10, max 100)", Required = false)] int limit = 10)
+        => CollectTcpStates(Math.Clamp(limit > 0 ? limit : 10, 1, 100));
 
     // ---------- platform ----------
 
@@ -542,11 +542,21 @@ public static class ResourceLimitsInspector
 
             var stdout = process.StandardOutput.ReadToEndAsync();
             var stderr = process.StandardError.ReadToEndAsync();
-            if (!process.WaitForExit(timeoutMs))
+            using var timeoutCts = new CancellationTokenSource(timeoutMs);
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ToolExecutionContext.CurrentToken, timeoutCts.Token);
+            try
+            {
+                process.WaitForExitAsync(linkedCts.Token).GetAwaiter().GetResult();
+            }
+            catch (OperationCanceledException)
             {
                 try { process.Kill(entireProcessTree: true); } catch { }
-                return (null, $"timed out after {timeoutMs} ms");
+                _ = stdout.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                _ = stderr.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                return (null, timeoutCts.IsCancellationRequested ? $"timed out after {timeoutMs} ms" : "cancelled");
             }
+            if (!stdout.Wait(500) || !stderr.Wait(500))
+                return (null, $"timed out after {timeoutMs} ms");
             return (stdout.Result, stderr.Result);
         }
         catch (Exception e)

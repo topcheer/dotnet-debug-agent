@@ -141,7 +141,7 @@ public static class HttpInspector
         [ToolParam("Max requests to return (default 20)", Required = false)] int limit = 20,
         [ToolParam("Only requests in flight for at least this long (ms)", Required = false)] double min_duration_ms = 0)
     {
-        if (limit <= 0) limit = 20;
+        limit = Math.Clamp(limit <= 0 ? 20 : limit, 1, 200);
         var minMs = min_duration_ms > 0 ? min_duration_ms : 0;
 
         var now = HttpRequestTracker.UtcNow();

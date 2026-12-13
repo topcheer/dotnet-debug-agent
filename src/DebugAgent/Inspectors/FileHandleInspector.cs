@@ -8,6 +8,8 @@ namespace DebugAgents;
 /// </summary>
 public static class FileHandleInspector
 {
+    internal static TimeSpan UlimitTimeout = TimeSpan.FromSeconds(2);
+    internal static string[] UlimitCommand = { "/bin/sh", "-c", "ulimit -n" };
     [DebugTool("get_handle_count", "Get count of open file handles/descriptors for the current process")]
     public static object GetHandleCount()
     {
@@ -98,26 +100,13 @@ public static class FileHandleInspector
                     }
                     else
                     {
-                        // Try running ulimit command
-                        try
-                        {
-                            var psi = new ProcessStartInfo
-                            {
-                                FileName = "/bin/sh",
-                                Arguments = "-c \"ulimit -n\"",
-                                RedirectStandardOutput = true,
-                                UseShellExecute = false,
-                            };
-                            var ulimitProc = Process.Start(psi);
-                            if (ulimitProc != null)
-                            {
-                                var output = ulimitProc.StandardOutput.ReadToEnd().Trim();
-                                ulimitProc.WaitForExit(2000);
-                                if (int.TryParse(output, out var fdLimit))
-                                    result["soft_limit"] = fdLimit;
-                            }
-                        }
-                        catch { }
+                        // Run ulimit with an enforced timeout (read stdout asynchronously so WaitForExit
+                        // is never deadlocked by an open pipe, and kill the entire process tree on timeout).
+                        var (output, timedOut) = RunCommandWithTimeout(UlimitCommand, UlimitTimeout, ToolExecutionContext.CurrentToken);
+                        if (timedOut)
+                            result["note"] = $"ulimit command timed out after {(int)Math.Ceiling(UlimitTimeout.TotalSeconds)}s";
+                        else if (output != null && int.TryParse(output.Trim(), out var fdLimit))
+                            result["soft_limit"] = fdLimit;
                     }
 
                     // Also try reading /proc/self/fd for current count
@@ -144,6 +133,54 @@ public static class FileHandleInspector
         catch (Exception ex)
         {
             return new { error = $"Failed to get handle limit: {ex.Message}" };
+        }
+    }
+
+    internal static (string? Output, bool TimedOut) RunCommandWithTimeout(string[] command, TimeSpan timeout, CancellationToken parentToken)
+    {
+        if (command.Length == 0) return (null, false);
+        try
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = command[0],
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+            };
+            foreach (var arg in command.Skip(1))
+                psi.ArgumentList.Add(arg);
+
+            using var proc = Process.Start(psi);
+            if (proc == null) return (null, false);
+
+            var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+            var stderrTask = proc.StandardError.ReadToEndAsync();
+
+            using var timeoutCts = new CancellationTokenSource(timeout);
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(parentToken, timeoutCts.Token);
+            try
+            {
+                proc.WaitForExitAsync(linkedCts.Token).GetAwaiter().GetResult();
+            }
+            catch (OperationCanceledException)
+            {
+                try { proc.Kill(entireProcessTree: true); } catch { }
+                _ = stdoutTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                _ = stderrTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                return (null, timeoutCts.IsCancellationRequested);
+            }
+
+            if (stdoutTask.Wait(500))
+            {
+                _ = stderrTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                return (stdoutTask.Result, false);
+            }
+            return (null, true);
+        }
+        catch
+        {
+            return (null, false);
         }
     }
 }

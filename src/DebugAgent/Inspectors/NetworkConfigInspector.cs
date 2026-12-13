@@ -209,11 +209,14 @@ public static class NetworkConfigInspector
         try
         {
             var lookup = Dns.GetHostAddressesAsync(hostname);
-            using var timeout = new CancellationTokenSource(DnsLookupTimeout);
-            var completed = await Task.WhenAny(lookup, Task.Delay(Timeout.InfiniteTimeSpan, timeout.Token)).ConfigureAwait(false);
+            using var timeoutCts = new CancellationTokenSource(DnsLookupTimeout);
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ToolExecutionContext.CurrentToken, timeoutCts.Token);
+            var completed = await Task.WhenAny(lookup, Task.Delay(Timeout.InfiniteTimeSpan, linkedCts.Token)).ConfigureAwait(false);
             if (completed != lookup)
             {
-                error = $"DNS resolution of '{hostname}' timed out after {DnsLookupTimeout.TotalSeconds:0} s";
+                error = timeoutCts.IsCancellationRequested
+                    ? $"DNS resolution of '{hostname}' timed out after {DnsLookupTimeout.TotalSeconds:0} s"
+                    : $"DNS resolution of '{hostname}' was cancelled";
                 // The abandoned lookup may still fault later; observe it so it never surfaces as unobserved.
                 _ = lookup.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
             }

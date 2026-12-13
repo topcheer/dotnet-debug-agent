@@ -26,7 +26,8 @@ public static class LoggingInspector
         if (!string.IsNullOrEmpty(level) && Enum.TryParse<LogLevel>(level, true, out var logLevel))
             entries = entries.Where(e => e.Level >= logLevel).ToList();
 
-        entries = entries.OrderByDescending(e => e.Timestamp).Take(limit).ToList();
+        var clampedLimit = Math.Clamp(limit > 0 ? limit : 20, 1, 200);
+        entries = entries.OrderByDescending(e => e.Timestamp).Take(clampedLimit).ToList();
 
         var result = entries.Select(e => new
         {
@@ -50,11 +51,12 @@ public static class LoggingInspector
         if (provider == null)
             return new { error = "InMemoryLoggerProvider not registered" };
 
+        var clampedLimit = Math.Clamp(limit > 0 ? limit : 30, 1, 200);
         var entries = provider.GetEntries()
             .Where(e => e.Message.Contains(keyword, StringComparison.OrdinalIgnoreCase) ||
                         e.Category.Contains(keyword, StringComparison.OrdinalIgnoreCase))
             .OrderByDescending(e => e.Timestamp)
-            .Take(limit)
+            .Take(clampedLimit)
             .Select(e => new
             {
                 timestamp = e.Timestamp.ToString("HH:mm:ss.fff"),

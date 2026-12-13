@@ -28,9 +28,33 @@ public static class RuntimeInspector
         };
     }
 
-    [DebugTool("trigger_gc", "Trigger garbage collection and show before/after comparison", Mutating = true)]
+    private static readonly object _gcLock = new();
+    private static long _lastGcTicks;
+    internal static TimeSpan GcCooldown = TimeSpan.FromSeconds(10);
+
+    internal static void ResetGcCooldownForTests()
+    {
+        lock (_gcLock) _lastGcTicks = 0;
+    }
+
+    [DebugTool("trigger_gc", "Trigger garbage collection and show before/after comparison (10s cooldown)", Mutating = true)]
     public static object TriggerGc()
     {
+        var nowTicks = DateTimeOffset.UtcNow.UtcTicks;
+        lock (_gcLock)
+        {
+            if (_lastGcTicks > 0)
+            {
+                var elapsed = TimeSpan.FromTicks(nowTicks - _lastGcTicks);
+                if (elapsed < GcCooldown)
+                {
+                    var remaining = Math.Max(1, (int)Math.Ceiling((GcCooldown - elapsed).TotalSeconds));
+                    return new { error = $"trigger_gc is on cooldown; retry in {remaining}s (minimum {(int)GcCooldown.TotalSeconds}s between calls)" };
+                }
+            }
+            _lastGcTicks = nowTicks;
+        }
+
         var before = GC.GetTotalMemory(false);
         var beforeWs = Process.GetCurrentProcess().WorkingSet64;
         GC.Collect();

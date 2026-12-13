@@ -32,8 +32,11 @@ public static class RedisInspector
         catch { return null; }
     }
 
-    [DebugTool("get_redis_info", "Get Redis server info (version, connected clients, memory, uptime) if IConnectionMultiplexer is registered")]
-    public static object GetRedisInfo()
+    /// <summary>Per-server timeout for Redis INFO queries.</summary>
+    internal static TimeSpan RedisTimeout = TimeSpan.FromSeconds(10);
+
+    [DebugTool("get_redis_info", "Get Redis server info (version, connected clients, memory, uptime; 10s timeout) if IConnectionMultiplexer is registered")]
+    public static async Task<object> GetRedisInfo()
     {
         var muxer = GetMultiplexer();
         if (muxer == null)
@@ -77,39 +80,33 @@ public static class RedisInspector
                             var endpointProp = sType.GetProperty("EndPoint");
                             var isConnectedProp = sType.GetProperty("IsConnected");
 
-                            // Try to get server info
+                            // Try to get server info with a bounded timeout (prefer InfoAsync over sync Info)
                             var infoResult = new Dictionary<string, object?>();
                             try
-                                                       {
-                                // Call Info() synchronously via reflection
-                                var infoMethod = sType.GetMethods()
-                                    .FirstOrDefault(m => m.Name == "Info" && m.GetParameters().Length == 0);
-                                if (infoMethod != null)
+                            {
+                                using var timeoutCts = new CancellationTokenSource(RedisTimeout);
+                                using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ToolExecutionContext.CurrentToken, timeoutCts.Token);
+                                var infoGroups = await InvokeServerInfoAsync(server, sType, linkedCts.Token).ConfigureAwait(false);
+                                if (infoGroups != null)
                                 {
-                                    var infoTask = infoMethod.Invoke(server, null) as dynamic;
-                                    if (infoTask != null)
+                                    foreach (var group in infoGroups)
                                     {
-                                        infoTask.Wait();
-                                        var infoGroups = infoTask.Result;
-                                        foreach (var group in (System.Collections.IEnumerable)infoGroups)
+                                        var groupType = group.GetType();
+                                        var catProp = groupType.GetProperty("Key");
+                                        var valsProp = groupType.GetProperty("Value");
+                                        var cat = catProp?.GetValue(group)?.ToString() ?? "";
+                                        var dict = valsProp?.GetValue(group) as System.Collections.IEnumerable;
+                                        if (dict != null)
                                         {
-                                            var groupType = group.GetType();
-                                            var catProp = groupType.GetProperty("Key");
-                                            var valsProp = groupType.GetProperty("Value");
-                                            var cat = catProp?.GetValue(group)?.ToString() ?? "";
-                                            var dict = valsProp?.GetValue(group) as System.Collections.IEnumerable;
-                                            if (dict != null)
+                                            var infoDict = new Dictionary<string, string>();
+                                            foreach (var kv in dict)
                                             {
-                                                var infoDict = new Dictionary<string, string>();
-                                                foreach (var kv in dict)
-                                                {
-                                                    var kvType = kv.GetType();
-                                                    var keyProp = kvType.GetProperty("Key");
-                                                    var valProp = kvType.GetProperty("Value");
-                                                    infoDict[keyProp?.GetValue(kv)?.ToString() ?? ""] = valProp?.GetValue(kv)?.ToString() ?? "";
-                                                }
-                                                infoResult[cat] = infoDict;
+                                                var kvType = kv.GetType();
+                                                var keyProp = kvType.GetProperty("Key");
+                                                var valProp = kvType.GetProperty("Value");
+                                                infoDict[keyProp?.GetValue(kv)?.ToString() ?? ""] = valProp?.GetValue(kv)?.ToString() ?? "";
                                             }
+                                            infoResult[cat] = infoDict;
                                         }
                                     }
                                 }
@@ -291,5 +288,53 @@ public static class RedisInspector
         {
             return new { error = $"Failed to get Redis pool stats: {ex.Message}" };
         }
+    }
+
+    private static async Task<System.Collections.IEnumerable?> InvokeServerInfoAsync(object server, Type serverType, CancellationToken ct)
+    {
+        var infoAsync = serverType.GetMethods()
+            .FirstOrDefault(m => m.Name == "InfoAsync" && m.GetParameters().All(p => p.HasDefaultValue));
+        if (infoAsync != null)
+        {
+            var args = infoAsync.GetParameters().Select(p => p.DefaultValue).ToArray();
+            if (infoAsync.Invoke(server, args) is Task task)
+            {
+                try
+                {
+                    await task.WaitAsync(ct).ConfigureAwait(false);
+                    return task.GetType().GetProperty("Result")?.GetValue(task) as System.Collections.IEnumerable;
+                }
+                catch
+                {
+                    _ = task.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                    throw;
+                }
+            }
+        }
+
+        var infoSync = serverType.GetMethods()
+            .FirstOrDefault(m => m.Name == "Info" && m.GetParameters().All(p => p.HasDefaultValue));
+        if (infoSync != null)
+        {
+            var args = infoSync.GetParameters().Select(p => p.DefaultValue).ToArray();
+            var task = Task.Run(() => infoSync.Invoke(server, args));
+            try
+            {
+                var raw = await task.WaitAsync(ct).ConfigureAwait(false);
+                if (raw is Task innerTask)
+                {
+                    await innerTask.WaitAsync(ct).ConfigureAwait(false);
+                    return innerTask.GetType().GetProperty("Result")?.GetValue(innerTask) as System.Collections.IEnumerable;
+                }
+                return raw as System.Collections.IEnumerable;
+            }
+            catch
+            {
+                _ = task.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                throw;
+            }
+        }
+
+        return null;
     }
 }

@@ -84,7 +84,7 @@ internal static class SecretMasker
         RegexOptions.IgnoreCase | RegexOptions.Multiline | RegexOptions.Compiled);
 
     private static readonly Regex UriPasswordRegex = new(
-        @"([a-z][a-z0-9+.-]*://[^/@:\s]*:)([^/@\s]+)(@)",
+        @"(\b[a-z][a-z0-9+.-]{1,15}://[^/@:\s]*:)([^/@\s]+)(@)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex QueryParamRegex = new(
@@ -216,7 +216,8 @@ internal static class SecretMasker
         var result = PemBlockRegex.Replace(text, MaskedValue);
         result = PemTruncatedRegex.Replace(result, MaskedValue);
         result = SensitiveHeaderLineRegex.Replace(result, $"$1{MaskedValue}");
-        result = UriPasswordRegex.Replace(result, $"$1{MaskedValue}$3");
+        if (result.Contains("://", StringComparison.Ordinal))
+            result = UriPasswordRegex.Replace(result, $"$1{MaskedValue}$3");
         result = QueryParamRegex.Replace(result, static m =>
         {
             var paramName = m.Groups[2].Value;

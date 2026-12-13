@@ -56,6 +56,13 @@ public class AgentConfig
     public bool AllowMutatingTools { get; set; }
 
     /// <summary>
+    /// Default per-tool timeout in seconds (<c>DEBUG_AGENT_TOOL_TIMEOUT_SECONDS</c> /
+    /// <c>DEBUG_AGENT__TOOL_TIMEOUT_SECONDS</c>). Defaults to 30; tools may declare their own
+    /// limit (e.g. <c>take_heap_snapshot</c> = 120s). Values &lt;= 0 fall back to 30.
+    /// </summary>
+    public int ToolTimeoutSeconds { get; set; } = ToolRegistry.DefaultToolTimeoutSeconds;
+
+    /// <summary>
     /// Seconds between flight-recorder samples (DEBUG_AGENT_METRICS_INTERVAL_SECONDS). Default 10;
     /// 0 disables sampling and both metric tools then answer with an error naming the variable;
     /// any other value outside 1..3600 falls back to the default. The last 720 samples are kept.
@@ -107,6 +114,7 @@ public class AgentConfig
         RateLimitPerMinute = EnvInt("RATE_LIMIT", RateLimitPerMinute);
         TrustedProxies = Env("TRUSTED_PROXIES", TrustedProxies);
         AllowMutatingTools = EnvBool("ALLOW_MUTATING_TOOLS", AllowMutatingTools, legacyPlainName: false);
+        ToolTimeoutSeconds = NormalizeToolTimeout(EnvInt("TOOL_TIMEOUT_SECONDS", ToolTimeoutSeconds));
         MetricsIntervalSeconds = MetricHistory.NormalizeInterval(EnvInt("METRICS_INTERVAL_SECONDS", MetricsIntervalSeconds));
         RuntimeToggle = EnvBool("RUNTIME_TOGGLE", RuntimeToggle, legacyPlainName: false);
         EnabledFile = Env("ENABLED_FILE", EnabledFile);
@@ -127,6 +135,9 @@ public class AgentConfig
         var value = Env(key, "");
         return int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var n) && n >= 0 ? n : def;
     }
+
+    internal static int NormalizeToolTimeout(int seconds) =>
+        seconds > 0 ? seconds : ToolRegistry.DefaultToolTimeoutSeconds;
 
     private static bool EnvBool(string key, bool def, bool legacyPlainName)
     {

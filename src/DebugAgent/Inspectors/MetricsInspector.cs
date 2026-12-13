@@ -67,7 +67,7 @@ public static class MetricsInspector
     }
 
     [DebugTool("get_custom_counters", "List registered System.Diagnostics.Metrics instruments and their current values")]
-    public static object GetCustomCounters()
+    public static async Task<object> GetCustomCounters()
     {
         var instruments = new List<object>();
 
@@ -78,7 +78,7 @@ public static class MetricsInspector
             // but we can use reflection or a MeterListener to capture them.
 
             // Try to enumerate known meters via reflection
-            var listener = new MeterListener();
+            using var listener = new MeterListener();
             var recordedValues = new ConcurrentDictionary<string, List<object>>();
 
             listener.InstrumentPublished = (instrument, l) =>
@@ -117,8 +117,8 @@ public static class MetricsInspector
 
             listener.Start();
 
-            // Wait briefly for measurements to be recorded
-            Thread.Sleep(200);
+            // Wait briefly for measurements to be recorded without blocking a thread.
+            await Task.Delay(200, ToolExecutionContext.CurrentToken).ConfigureAwait(false);
 
             listener.Dispose();
 
@@ -154,7 +154,7 @@ public static class MetricsInspector
     }
 
     [DebugTool("get_event_counters", "List registered EventCounters and their values")]
-    public static object GetEventCounters()
+    public static async Task<object> GetEventCounters()
     {
         var counters = new List<object>();
 
@@ -164,8 +164,8 @@ public static class MetricsInspector
             using var listener = new CounterCaptureListener();
             listener.Enable();
 
-            // Wait for counters to be reported
-            Thread.Sleep(500);
+            // Wait for counters to be reported without blocking a thread.
+            await Task.Delay(500, ToolExecutionContext.CurrentToken).ConfigureAwait(false);
 
             counters = listener.GetCounters();
 
