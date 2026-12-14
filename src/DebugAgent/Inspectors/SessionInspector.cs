@@ -54,11 +54,12 @@ public static class SessionInspector
         lock (Gate) Stores.Clear();
     }
 
-    // M3 rule 6: an 8-character hash prefix instead of the raw session ID.
+    // M3 rule 6: an 8-character SHA-256 prefix instead of the raw session ID, in the sha256:xxxxxxxx form
+    // the egress redactor recognises and keeps (the same form as Go, Ruby, Python and Node).
     internal static string HashSessionId(string sessionId)
     {
         var hash = SHA256.HashData(Encoding.UTF8.GetBytes(sessionId));
-        return Convert.ToHexString(hash).ToLowerInvariant()[..8];
+        return "sha256:" + Convert.ToHexString(hash).ToLowerInvariant()[..8];
     }
 
     [DebugTool("get_active_sessions", "Active user sessions from the session stores the host registered with SessionInspector.RegisterSessionStore; session IDs are hashed (ASP.NET Core's own session stores cannot be enumerated)")]
@@ -101,8 +102,7 @@ public static class SessionInspector
                         session_id = HashSessionId(s.SessionId),
                         user = s.User is null ? null : SecretMasker.RedactString(s.User),
                         created_at = s.CreatedAt?.ToString("yyyy-MM-dd'T'HH:mm:sszzz"),
-                        expires_at = s.ExpiresAt?.ToString("yyyy-MM-dd'T'HH:mm:sszzz"),
-                    }).ToList(),
+                        expires_at = s.ExpiresAt?.ToString("yyyy-MM-dd'T'HH:mm:sszzz"),                    }).ToList(),
                     ["error"] = null,
                 });
             }

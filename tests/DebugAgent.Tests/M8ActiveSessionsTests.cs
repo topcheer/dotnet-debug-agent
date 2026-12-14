@@ -55,7 +55,7 @@ public class M8ActiveSessionsTests
         Assert.Equal(2, sessions.Count);
 
         var hash = sessions[0].GetProperty("session_id").GetString()!;
-        Assert.Matches("^[0-9a-f]{8}$", hash);
+        Assert.Matches("^sha256:[0-9a-f]{8}$", hash);
         Assert.DoesNotContain("raw-session-id", result.GetRawText(), StringComparison.OrdinalIgnoreCase);
         Assert.Equal("alice", sessions[0].GetProperty("user").GetString());
         Assert.Equal("2026-12-14T10:00:00+00:00", sessions[0].GetProperty("created_at").GetString());
@@ -84,6 +84,19 @@ public class M8ActiveSessionsTests
 
         var only = ContractTool.Call("get_active_sessions", new() { ["store_name"] = "memory" });
         Assert.Equal(1, only.GetProperty("stores").GetArrayLength());
+    }
+
+    [Fact]
+    public void egress_redaction_keeps_a_hashed_session_id_but_masks_raw_ids_and_hash_shaped_secrets()
+    {
+        var redacted = SecretMasker.RedactJson(
+            "{\"session_id\":\"sha256:0123abcd\",\"raw\":{\"session_id\":\"raw-id-123\"},\"password\":\"sha256:0123abcd\",\"id\":\"sha256:0123abcd\"}");
+        using var doc = JsonDocument.Parse(redacted);
+        var root = doc.RootElement;
+        Assert.Equal("sha256:0123abcd", root.GetProperty("session_id").GetString());
+        Assert.Equal("[REDACTED]", root.GetProperty("raw").GetProperty("session_id").GetString());
+        Assert.Equal("[REDACTED]", root.GetProperty("password").GetString());
+        Assert.Equal("sha256:0123abcd", root.GetProperty("id").GetString());   // not a session-id key: nothing to protect
     }
 
     [Fact]

@@ -3,7 +3,7 @@
 An AI-powered runtime debugging agent that embeds directly into your ASP.NET Core application. Add one package reference, configure an LLM key, and chat with your live app at `/agent` to inspect DI services, configuration, health checks, logs, EF Core, cache, endpoints, memory, GC, and much more.
 
 [![NuGet](https://img.shields.io/nuget/v/DebugAgent.svg)](https://www.nuget.org/packages/DebugAgent/)
-![Tools](https://img.shields.io/badge/tools-87-blue)
+![Tools](https://img.shields.io/badge/tools-88-blue)
 ![Inspectors](https://img.shields.io/badge/inspectors-29-green)
 ![.NET](https://img.shields.io/badge/.NET-8.0%2B-512BD4)
 ![NuGet](https://img.shields.io/badge/NuGet-DebugAgent-004880)
@@ -102,7 +102,7 @@ The LLM settings from step 3 are read from environment variables by the one-line
 `DebugAgent:Llm`), register with the configuration: `builder.Services.AddDebugAgent(builder.Configuration)` -
 environment variables still override the file values.
 
-## Inspectors & Tools (87 tools across 29 inspectors)
+## Inspectors & Tools (88 tools across 29 inspectors)
 
 **77 read-only tools** are offered to the model; the 3 mutating ones (`trigger_gc`, `set_log_level`,
 `clear_cache`) are hidden and refused until `DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true`.
@@ -145,6 +145,7 @@ Run and inspect `Microsoft.Extensions.Diagnostics.HealthChecks`.
 |------|-------------|
 | `get_health_status` | Run all health checks and return per-component status with timing |
 | `get_registered_health_checks` | List all registered health checks without executing them |
+| `get_health_detail` | Run one registered health check by name: status (`UP`, `DEGRADED`, `DOWN`), duration, the data it produced, 10 s limit; an unknown name answers with `error` and the registered names |
 
 ### Logging (LoggingInspector)
 
@@ -258,7 +259,7 @@ Inspect authentication, authorization policies, and CORS configuration.
 
 ### User Sessions (SessionInspector)
 
-ASP.NET Core's `ISession` is per-request and its built-in stores cannot enumerate sessions, so the host registers a view of its store with `SessionInspector.RegisterSessionStore(name, store)` (`ISessionStoreInspector`: `ListSessions`, `CountSessions`); session IDs are reported as an 8-character hash.
+ASP.NET Core's `ISession` is per-request and its built-in stores cannot enumerate sessions, so the host registers a view of its store with `SessionInspector.RegisterSessionStore(name, store)` (`ISessionStoreInspector`: `ListSessions`, `CountSessions`); session IDs are reported as a `sha256:` hash prefix that the agent's redaction leaves visible.
 
 | Tool | Description |
 |------|-------------|

@@ -111,6 +111,13 @@ internal static class SecretMasker
         @"\b(?:sk-(?:proj-|live-|test-|ant-api\d+-|or-v\d+-)?[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,}|AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[0-9A-Za-z-]{10,}|glpat-[0-9A-Za-z_-]{10,}|hvs\.[0-9A-Za-z_-]{10,})\b",
         RegexOptions.Compiled);
 
+    // M3 rule 6 lets a session-listing tool show an 8-character SHA-256 prefix instead of the raw ID. The
+    // hash is written as sha256:xxxxxxxx so the egress redactor can tell it from a raw ID (the same form
+    // in Go, Ruby, Python and Node) and keep it under a session-id key.
+    private static readonly Regex HashedSessionIdRegex = new(
+        @"\Asha256:[0-9a-f]{8}\z",
+        RegexOptions.Compiled);
+
     /// <summary>
     /// Determines whether <paramref name="key"/> names a secret value according to M3 rules 2 &amp; 3:
     /// case-insensitive, ignores '-', '_', whitespace, splits camelCase/PascalCase, matches secret roots,
@@ -172,6 +179,17 @@ internal static class SecretMasker
 
         return false;
     }
+
+    /// <summary>A session-ID key (its tokens, joined, contain "sessionid"), the keys rule 6 talks about.</summary>
+    internal static bool IsSessionIdKey(string? key)
+    {
+        if (string.IsNullOrWhiteSpace(key)) return false;
+        var joined = string.Concat(key.Split(new[] { ':', '.', '/' }, StringSplitOptions.RemoveEmptyEntries).SelectMany(TokenizeSegment));
+        return joined.Contains("sessionid", StringComparison.Ordinal);
+    }
+
+    private static bool IsHashedSessionId(string? value) =>
+        value is not null && HashedSessionIdRegex.IsMatch(value);
 
     private static List<string> TokenizeSegment(string segment)
     {
@@ -388,7 +406,8 @@ internal static class SecretMasker
             if (kind is JsonValueKind.String or JsonValueKind.Number or JsonValueKind.Object or JsonValueKind.Array)
             {
                 if (kind == JsonValueKind.String && node is JsonValue existing && existing.TryGetValue<string>(out var existingStr)
-                    && string.Equals(existingStr, MaskedValue, StringComparison.Ordinal))
+                    && (string.Equals(existingStr, MaskedValue, StringComparison.Ordinal)
+                        || (IsSessionIdKey(parentKey) && IsHashedSessionId(existingStr))))
                 {
                     return node;
                 }

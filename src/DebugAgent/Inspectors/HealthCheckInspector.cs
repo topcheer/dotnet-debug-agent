@@ -97,4 +97,107 @@ public static class HealthCheckInspector
 
         return new { total = checks.Count, health_checks = checks };
     }
+
+    // ── get_health_detail (M8 contract) ────────────────────────────────────────────
+
+    private static List<(string Name, string FailureStatus, List<string> Tags)> Registrations()
+    {
+        var services = AgentContext.Services;
+        if (services == null) return new List<(string, string, List<string>)>();
+        var options = services.GetService<IOptions<HealthCheckServiceOptions>>()?.Value.Registrations;
+        var registrations = options != null && options.Count > 0
+            ? options
+            : services.GetServices<HealthCheckRegistration>().ToList();
+        return registrations
+            .Select(r => (r.Name, r.FailureStatus.ToString(), r.Tags.ToList()))
+            .OrderBy(r => r.Name, StringComparer.Ordinal)
+            .ToList();
+    }
+
+    private static string Rfc3339(DateTimeOffset value) => value.ToString("yyyy-MM-dd'T'HH:mm:ss.fffzzz");
+
+    [DebugTool("get_health_detail", "Run one registered health check by name and return its status (UP, DEGRADED or DOWN), duration and data (10 s limit)")]
+    public static async Task<object> GetHealthDetail([ToolParam("Name of the health check to run")] string component_name)
+    {
+        var registrations = Registrations();
+        var registration = registrations.FirstOrDefault(r => r.Name == component_name);
+        var dotnet = new Dictionary<string, object?>
+        {
+            ["failure_status"] = registration == default ? null : registration.FailureStatus,
+            ["tags"] = registration == default ? new List<string>() : registration.Tags,
+            ["exception_type"] = null,
+            ["description"] = null,
+            ["registered_checks"] = registrations.Select(r => r.Name).ToList(),
+        };
+
+        Dictionary<string, object?> Answer(string? status, double? latencyMs, object? details, string? error, string? timestamp) =>
+            new()
+            {
+                ["name"] = status == null && error != null && error.StartsWith("No health check", StringComparison.Ordinal) ? null : (status == null ? null : component_name),
+                ["status"] = status,
+                ["latency_ms"] = latencyMs,
+                ["details"] = details,
+                ["available"] = error != null && error.StartsWith("No health check", StringComparison.Ordinal)
+                    ? registrations.Select(r => r.Name).ToList()
+                    : null,
+                ["error"] = error,
+                ["timestamp"] = timestamp,
+                ["dotnet"] = dotnet,
+            };
+
+        var services = AgentContext.Services;
+        if (services == null)
+            return Answer(null, null, null, "Service provider not available", null);
+
+        var healthService = services.GetService<HealthCheckService>();
+        if (healthService == null)
+            return Answer(null, null, null, "HealthCheckService not registered. Add: builder.Services.AddHealthChecks()", null);
+
+        if (registration == default)
+            return Answer(null, null, null, $"No health check registered for '{component_name}'", null);
+
+        var timeout = HealthCheckTimeout;
+        using var timeoutCts = new CancellationTokenSource(timeout);
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ToolExecutionContext.CurrentToken, timeoutCts.Token);
+        var ranAt = DateTimeOffset.UtcNow;
+        var checkTask = healthService.CheckHealthAsync(predicate => predicate.Name == component_name, linkedCts.Token);
+        var delayTask = Task.Delay(Timeout.InfiniteTimeSpan, linkedCts.Token);
+        var completed = await Task.WhenAny(checkTask, delayTask).ConfigureAwait(false);
+        if (completed != checkTask)
+        {
+            _ = checkTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+            if (timeoutCts.IsCancellationRequested)
+                return Answer(null, null, null, $"health check timed out after {Math.Max(1, (int)Math.Ceiling(timeout.TotalSeconds))}s", Rfc3339(ranAt));
+            return Answer(null, null, null, "health check cancelled", Rfc3339(ranAt));
+        }
+
+        HealthReport report;
+        try
+        {
+            report = await checkTask.ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested)
+        {
+            return Answer(null, null, null, $"health check timed out after {Math.Max(1, (int)Math.Ceiling(timeout.TotalSeconds))}s", Rfc3339(ranAt));
+        }
+
+        var entry = report.Entries.FirstOrDefault(e => e.Key == component_name).Value;
+        var statusText = entry.Status switch
+        {
+            HealthStatus.Healthy => "UP",
+            HealthStatus.Degraded => "DEGRADED",
+            _ => "DOWN",
+        };
+        dotnet["description"] = entry.Description is null ? null : SecretMasker.RedactString(entry.Description);
+        dotnet["exception_type"] = entry.Exception?.GetType().Name;
+
+        // What the check produced: its data when it has any (values keep their type; the engine's egress
+        // redaction masks secret keys and values on the way out), otherwise its description.
+        object? details = entry.Data.Count > 0
+            ? entry.Data.ToDictionary(d => d.Key, d => d.Value)
+            : entry.Description is null ? null : SecretMasker.RedactString(entry.Description);
+
+        return Answer(statusText, Math.Round(entry.Duration.TotalMilliseconds, 1), details,
+            entry.Exception is null ? null : SecretMasker.RedactString(entry.Exception.Message), Rfc3339(ranAt));
+    }
 }

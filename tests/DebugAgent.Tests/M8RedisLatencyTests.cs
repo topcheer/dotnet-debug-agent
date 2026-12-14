@@ -12,7 +12,7 @@ public class M8RedisLatencyTests
 {
     public M8RedisLatencyTests() => RedisInspector.ResetForTests();
 
-    private sealed class FakeClient(Func<CancellationToken, Task<TimeSpan>> ping, string? endpoint = null) : IRedisPingClient
+    private sealed class FakeClient(Func<CancellationToken, Task<TimeSpan>> ping) : IRedisPingClient
     {
         public Task<TimeSpan> PingAsync(CancellationToken cancellationToken) => ping(cancellationToken);
     }

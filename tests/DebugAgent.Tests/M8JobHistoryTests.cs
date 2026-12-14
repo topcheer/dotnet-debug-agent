@@ -73,9 +73,16 @@ public class M8JobHistoryTests
         Assert.Empty(idle.GetProperty("history").EnumerateArray());
         Assert.Equal(JsonValueKind.Null, idle.GetProperty("avg_duration_ms").ValueKind);
 
-        var limited = ContractTool.Call("get_job_history", new() { ["job_name"] = "busy", ["limit"] = 1000 });
-        Assert.Equal(500, limited.GetProperty("jobs")[0].GetProperty("history").GetArrayLength()); // clamp to the contract's 500
+        // The tool's own bound (the contract's 500) is visible before the budget; through the engine path
+        // the M6 budget then trims the long history array to its first 20 entries.
+        var limited = ContractTool.CallRaw("get_job_history", new() { ["job_name"] = "busy", ["limit"] = 1000 });
+        Assert.Equal(500, limited.GetProperty("jobs")[0].GetProperty("history").GetArrayLength());
         Assert.Equal(1, limited.GetProperty("job_count").GetInt32());
+        var budgeted = ContractTool.Call("get_job_history", new() { ["job_name"] = "busy", ["limit"] = 1000 });
+        var trimmed = budgeted.GetProperty("jobs")[0];
+        Assert.Equal(20, trimmed.GetProperty("history").GetArrayLength());
+        Assert.Equal(480, trimmed.GetProperty("history_truncated").GetInt32());   // of the 500 the tool kept
+        Assert.Equal(600, trimmed.GetProperty("total_runs").GetInt32());
     }
 
     [Fact]
