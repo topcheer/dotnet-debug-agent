@@ -79,8 +79,12 @@ internal static class SecretMasker
         @"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*",
         RegexOptions.Compiled);
 
+    // The leading whitespace is horizontal only ([^\S\r\n]): under Multiline, `^` matches at every
+    // line start and `\s*` would also eat the newlines, so a run of blank lines was rescanned from
+    // each of its line starts and the scan grew with the square of the run's length (M8 rule R).
+    // A line's indentation is matched the same way as before; the redacted text does not change.
     private static readonly Regex SensitiveHeaderLineRegex = new(
-        @"^(\s*(?:Authorization|Cookie|Set-Cookie|X-API-Key)\s*:\s*)(.+)$",
+        @"^([^\S\r\n]*(?:Authorization|Cookie|Set-Cookie|X-API-Key)\s*:\s*)(.+)$",
         RegexOptions.IgnoreCase | RegexOptions.Multiline | RegexOptions.Compiled);
 
     private static readonly Regex UriPasswordRegex = new(
