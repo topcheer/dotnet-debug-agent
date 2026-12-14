@@ -3,8 +3,8 @@
 An AI-powered runtime debugging agent that embeds directly into your ASP.NET Core application. Add one package reference, configure an LLM key, and chat with your live app at `/agent` to inspect DI services, configuration, health checks, logs, EF Core, cache, endpoints, memory, GC, and much more.
 
 [![NuGet](https://img.shields.io/nuget/v/DebugAgent.svg)](https://www.nuget.org/packages/DebugAgent/)
-![Tools](https://img.shields.io/badge/tools-89-blue)
-![Inspectors](https://img.shields.io/badge/inspectors-30-green)
+![Tools](https://img.shields.io/badge/tools-90-blue)
+![Inspectors](https://img.shields.io/badge/inspectors-31-green)
 ![.NET](https://img.shields.io/badge/.NET-8.0%2B-512BD4)
 ![NuGet](https://img.shields.io/badge/NuGet-DebugAgent-004880)
 
@@ -102,9 +102,9 @@ The LLM settings from step 3 are read from environment variables by the one-line
 `DebugAgent:Llm`), register with the configuration: `builder.Services.AddDebugAgent(builder.Configuration)` -
 environment variables still override the file values.
 
-## Inspectors & Tools (89 tools across 30 inspectors)
+## Inspectors & Tools (90 tools across 31 inspectors)
 
-**86 read-only tools** are offered to the model; the 3 mutating ones (`trigger_gc`, `set_log_level`,
+**87 read-only tools** are offered to the model; the 3 mutating ones (`trigger_gc`, `set_log_level`,
 `clear_cache`) are hidden and refused until `DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true`.
 
 ### DI Container (ServiceCollectionInspector)
@@ -207,6 +207,7 @@ Inspect CLR runtime: memory, GC, thread pool, and process info.
 | Tool | Description |
 |------|-------------|
 | `get_thread_pool_info` | Thread pool worker and IO threads, queue length |
+| `get_threadpool_stats` | Thread-pool state in constant time: worker and I/O threads (max, min, available, busy), live threads, queued and completed work items, queue depth |
 | `get_process_info` | Process ID, uptime, CPU, thread count |
 | `trigger_gc` | Trigger garbage collection and show before/after comparison *(mutating: hidden unless `DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true`)* |
 | `get_disk_usage` | Get disk usage for current working directory |
