@@ -3,8 +3,8 @@
 An AI-powered runtime debugging agent that embeds directly into your ASP.NET Core application. Add one package reference, configure an LLM key, and chat with your live app at `/agent` to inspect DI services, configuration, health checks, logs, EF Core, cache, endpoints, memory, GC, and much more.
 
 [![NuGet](https://img.shields.io/nuget/v/DebugAgent.svg)](https://www.nuget.org/packages/DebugAgent/)
-![Tools](https://img.shields.io/badge/tools-82-blue)
-![Inspectors](https://img.shields.io/badge/inspectors-27-green)
+![Tools](https://img.shields.io/badge/tools-84-blue)
+![Inspectors](https://img.shields.io/badge/inspectors-28-green)
 ![.NET](https://img.shields.io/badge/.NET-8.0%2B-512BD4)
 ![NuGet](https://img.shields.io/badge/NuGet-DebugAgent-004880)
 
@@ -102,7 +102,7 @@ The LLM settings from step 3 are read from environment variables by the one-line
 `DebugAgent:Llm`), register with the configuration: `builder.Services.AddDebugAgent(builder.Configuration)` -
 environment variables still override the file values.
 
-## Inspectors & Tools (82 tools across 27 inspectors)
+## Inspectors & Tools (84 tools across 28 inspectors)
 
 **77 read-only tools** are offered to the model; the 3 mutating ones (`trigger_gc`, `set_log_level`,
 `clear_cache`) are hidden and refused until `DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true`.
@@ -168,6 +168,15 @@ Inspect Entity Framework Core `DbContext` registrations, entities, providers, an
 | `get_db_context_info` | Get entity types, provider, and connection for a DbContext |
 | `get_db_migrations` | List applied and pending migrations for all DbContexts |
 | `get_db_connection_stats` | Get connection state, provider, and database info |
+
+### Connection Pools (ConnectionPoolInspector)
+
+ADO.NET exposes no pool counters, so the host registers its pools with `ConnectionPoolInspector.RegisterPool(name, provider, snapshot)` and times acquisitions and checkouts with `RecordAcquire`, `RecordCheckout` and `RecordReturn`; a pool nothing was recorded for reports `null` figures and a `message` saying how to register.
+
+| Tool | Description |
+|------|-------------|
+| `detect_pool_leaks` | Heuristic leak check of each registered pool: connections held longer than `threshold_seconds` (default 30), a pool at capacity with requests waiting, no idle connections |
+| `get_pool_wait_stats` | How long requests waited for a connection from each registered pool: samples, average, P95, maximum, timeouts, requests waiting |
 
 ### Memory Cache (CacheInspector)
 
