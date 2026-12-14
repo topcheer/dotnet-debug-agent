@@ -23,6 +23,8 @@ public class ChatCallback
 /// </summary>
 public class DebugEngine
 {
+    internal const string CancelledToolResult = "{\"error\": \"cancelled by user\"}";
+
     private readonly AgentConfig _config;
     private readonly LLMClient _llm;
     private readonly ToolRegistry _tools;
@@ -175,6 +177,9 @@ public class DebugEngine
 
         for (int round = 0; round < maxRounds; round++)
         {
+            // Checkpoint before each model call (C1.6).
+            if (cancellationToken.IsCancellationRequested) return;
+
             // Check if context compression is needed
             if (round > 0 && _compressor.NeedsCompression(session.CurrentContextTokens))
             {
@@ -184,6 +189,7 @@ public class DebugEngine
                     callback.OnContent?.Invoke($"\n\n> [Context auto-compressed: {result.OriginalTokens} → ~{result.CompressedTokens} tokens ({result.Strategy})]\n\n");
                     callback.OnContextCompressed?.Invoke(result.OriginalTokens, result.CompressedTokens, result.RemovedRounds);
                 }
+                if (cancellationToken.IsCancellationRequested) return;
             }
 
             // Build the request
@@ -227,14 +233,16 @@ public class DebugEngine
                 // If empty content after tool calls, ask the LLM to summarize
                 if (string.IsNullOrEmpty(content) && round > 0)
                 {
+                    if (cancellationToken.IsCancellationRequested) return;
                     session.AddMessage(ChatMessage.Assistant(""));
                     session.AddMessage(ChatMessage.User("Based on the tool results above, please provide a clear analysis and summary."));
                     continue;
                 }
 
-                // No tool calls — final answer
+                // No tool calls — final answer (keep produced message even if client disconnected mid-stream, C1.7).
                 session.AddMessage(ChatMessage.Assistant(content));
-                callback.OnComplete?.Invoke();
+                if (!cancellationToken.IsCancellationRequested)
+                    callback.OnComplete?.Invoke();
                 return;
             }
 
@@ -242,9 +250,14 @@ public class DebugEngine
             session.AddMessage(ChatMessage.Assistant(contentBuilder.ToString(), toolCalls));
 
             // Execute tool calls: contiguous read-only calls run concurrently (max 4, call order
-            // preserved); mutating calls run strictly serially.
-            await ExecuteToolCallsAsync(toolCalls, session, callback, cancellationToken).ConfigureAwait(false);
+            // preserved); mutating calls run strictly serially. Unexecuted calls get paired with
+            // {"error": "cancelled by user"} on cancellation (C1.6 / C1.7).
+            var cancelled = await ExecuteToolCallsAsync(toolCalls, session, callback, cancellationToken).ConfigureAwait(false);
+            if (cancelled || cancellationToken.IsCancellationRequested) return;
         }
+
+        // Checkpoint before final summary (C1.6 / C1.7): no final summary when cancelled.
+        if (cancellationToken.IsCancellationRequested) return;
 
         // Reached max rounds — force final summary with tool_choice=none
         var finalMessages = new List<object>();
@@ -276,7 +289,7 @@ public class DebugEngine
         );
     }
 
-    private async Task ExecuteToolCallsAsync(
+    private async Task<bool> ExecuteToolCallsAsync(
         List<ToolCallResult> toolCalls,
         ChatSession session,
         ChatCallback callback,
@@ -303,11 +316,20 @@ public class DebugEngine
         var idx = 0;
         while (idx < prepared.Count)
         {
+            // Checkpoint before starting the next tool / batch (C1.6 / C1.7).
+            if (cancellationToken.IsCancellationRequested)
+            {
+                for (var rem = idx; rem < prepared.Count; rem++)
+                    session.AddMessage(ChatMessage.Tool(prepared[rem].Call.Id, CancelledToolResult));
+                return true;
+            }
+
             if (prepared[idx].Mutating)
             {
                 var item = prepared[idx++];
                 callback.OnToolStart?.Invoke(item.Name);
-                var jsonResult = await ExecutePreparedToolAsync(item.Name, item.Args, item.ParseError, cancellationToken).ConfigureAwait(false);
+                // Once started, let the tool finish (bounded by the M5 timeout, not interrupted by disconnect).
+                var jsonResult = await ExecutePreparedToolAsync(item.Name, item.Args, item.ParseError).ConfigureAwait(false);
                 callback.OnToolResult?.Invoke(item.Name, jsonResult);
                 session.AddMessage(ChatMessage.Tool(item.Call.Id, jsonResult));
                 continue;
@@ -319,60 +341,76 @@ public class DebugEngine
                 idx++;
             var count = idx - start;
 
-            for (var i = 0; i < count; i++)
-                callback.OnToolStart?.Invoke(prepared[start + i].Name);
-
             var results = new string[count];
+            var executed = new bool[count];
             if (count == 1)
             {
                 var single = prepared[start];
-                results[0] = await ExecutePreparedToolAsync(single.Name, single.Args, single.ParseError, cancellationToken).ConfigureAwait(false);
+                callback.OnToolStart?.Invoke(single.Name);
+                results[0] = await ExecutePreparedToolAsync(single.Name, single.Args, single.ParseError).ConfigureAwait(false);
+                executed[0] = true;
             }
             else
             {
-                using var gate = new SemaphoreSlim(ToolRegistry.MaxConcurrentReadOnlyCalls, ToolRegistry.MaxConcurrentReadOnlyCalls);
-                var tasks = new Task[count];
-                for (var i = 0; i < count; i++)
+                // Bounded worker pool (max 4 concurrent read-only calls, matching M5). Each worker
+                // checks the cancel flag after a tool ends before picking up the next call (C1.6).
+                var nextOffset = -1;
+                var startLock = new object();
+                var workerCount = Math.Min(count, ToolRegistry.MaxConcurrentReadOnlyCalls);
+                var workers = new Task[workerCount];
+                for (var w = 0; w < workerCount; w++)
                 {
-                    var offset = i;
-                    var item = prepared[start + offset];
-                    tasks[offset] = Task.Run(async () =>
+                    workers[w] = Task.Run(async () =>
                     {
-                        await gate.WaitAsync().ConfigureAwait(false);
-                        try
+                        while (true)
                         {
-                            results[offset] = await ExecutePreparedToolAsync(item.Name, item.Args, item.ParseError, cancellationToken).ConfigureAwait(false);
-                        }
-                        finally
-                        {
-                            gate.Release();
+                            var offset = Interlocked.Increment(ref nextOffset);
+                            if (offset >= count) return;
+
+                            if (cancellationToken.IsCancellationRequested)
+                            {
+                                results[offset] = CancelledToolResult;
+                                continue;
+                            }
+
+                            var item = prepared[start + offset];
+                            lock (startLock)
+                                callback.OnToolStart?.Invoke(item.Name);
+
+                            // C1.6: do not interrupt an already-running tool (still bounded by M5 timeout).
+                            results[offset] = await ExecutePreparedToolAsync(item.Name, item.Args, item.ParseError).ConfigureAwait(false);
+                            executed[offset] = true;
                         }
                     });
                 }
-                await Task.WhenAll(tasks).ConfigureAwait(false);
+                await Task.WhenAll(workers).ConfigureAwait(false);
             }
 
             for (var i = 0; i < count; i++)
             {
                 var item = prepared[start + i];
-                callback.OnToolResult?.Invoke(item.Name, results[i]);
+                if (executed[i])
+                    callback.OnToolResult?.Invoke(item.Name, results[i]);
                 session.AddMessage(ChatMessage.Tool(item.Call.Id, results[i]));
             }
         }
+
+        return cancellationToken.IsCancellationRequested;
     }
 
     private async Task<string> ExecutePreparedToolAsync(
         string toolName,
         Dictionary<string, object>? args,
-        string? parseError,
-        CancellationToken cancellationToken)
+        string? parseError)
     {
         if (parseError != null)
             return ToolResultFormatter.Format(new { error = SecretMasker.RedactString(parseError) }, _toolResultMaxChars);
 
         try
         {
-            var result = await _tools.ExecuteAsync(toolName, args ?? new Dictionary<string, object>(), cancellationToken).ConfigureAwait(false);
+            // Pass CancellationToken.None so a client disconnect does not interrupt an already-running
+            // tool (C1.6); the registry's own M5 deadline still bounds tool execution.
+            var result = await _tools.ExecuteAsync(toolName, args ?? new Dictionary<string, object>(), CancellationToken.None).ConfigureAwait(false);
             // Serialize + redact, then trim by shape within the budget (M6); within budget the string is untouched.
             return ToolResultFormatter.Format(result, _toolResultMaxChars);
         }

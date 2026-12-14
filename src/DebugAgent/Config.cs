@@ -92,6 +92,10 @@ public class AgentConfig
     /// </summary>
     public string EnabledFile { get; set; } = "";
 
+    // Interval between SSE ": ping" heartbeat comments while generating (C1.5). Defaults to 15s;
+    // internal so unit tests can shorten it without waiting 15 seconds or changing the public API.
+    internal TimeSpan SseHeartbeatInterval { get; set; } = TimeSpan.FromSeconds(15);
+
     public LLMConfig LLM { get; set; } = new();
 
     public static AgentConfig FromEnvironment()

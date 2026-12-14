@@ -14,3 +14,4 @@ secrets.json
 *.db-journal
 demo-recordings/
 node_modules/
+page-tests/page.html

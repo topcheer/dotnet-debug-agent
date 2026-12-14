@@ -1,13 +1,21 @@
 namespace DebugAgents;
 
+/// <summary>
+/// Embedded single-file chat UI served at the agent's base path.
+/// The page computes <c>BASE_PATH</c> from <c>window.location.pathname</c> in the browser
+/// rather than using server-side substitution.
+/// </summary>
 internal static class ChatPage
 {
+    /// <summary>
+    /// Rendered HTML document for the chat UI. The page reads its base path from the browser.
+    /// </summary>
     internal const string Html = """
 <!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content">
 <title>.NET Debug Agent</title>
 <style>
   :root {
@@ -144,6 +152,7 @@ internal static class ChatPage
   .md pre code {
     display: block; background: none; padding: 10px 14px;
     font-size: 13px; line-height: 1.5; overflow-x: auto;
+    white-space: pre; -webkit-overflow-scrolling: touch;
   }
   .md blockquote {
     margin: 8px 0; padding: 6px 14px; border-left: 3px solid var(--accent);
@@ -201,6 +210,8 @@ internal static class ChatPage
   }
   .send-btn:hover:not(:disabled) { background: var(--accent-hover); }
   .send-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+  .send-btn[data-state="generating"] { background: var(--red); }
+  .send-btn[data-state="generating"]:hover:not(:disabled) { background: #ff6a63; }
 
   ::-webkit-scrollbar { width: 6px; height: 6px; }
   ::-webkit-scrollbar-track { background: var(--bg); }
@@ -216,6 +227,22 @@ internal static class ChatPage
     max-width: var(--max-width); margin: 0 auto; padding: 8px 12px;
     background: rgba(210, 153, 34, 0.08); border: 1px solid var(--orange);
     border-radius: 6px; font-size: 12px; color: var(--orange); text-align: center;
+  }
+
+  @media (max-width: 640px) {
+    body { height: 100dvh; }
+    .header {
+      padding: 10px 14px;
+      padding-top: calc(10px + env(safe-area-inset-top));
+    }
+    .chat-container { padding: 12px; }
+    .message-avatar { display: none; }
+    .input-area {
+      padding: 10px 12px;
+      padding-bottom: calc(10px + env(safe-area-inset-bottom));
+    }
+    #input, .input-field { font-size: 16px; }
+    .send-btn { min-width: 44px; min-height: 44px; }
   }
 </style>
 </head>
@@ -242,13 +269,13 @@ internal static class ChatPage
   <div class="input-area">
     <div class="input-wrapper">
       <textarea class="input-field" id="input" placeholder="Describe the issue... (Shift+Enter for newline)" rows="1"></textarea>
-      <button class="send-btn" id="send">Send</button>
+      <button class="send-btn" id="send" data-state="idle">Send</button>
     </div>
   </div>
 
 <script>
 const sessionId = 'session-' + Math.random().toString(36).substring(2, 11);
-const BASE_PATH = window.location.pathname;
+const BASE_PATH = window.location.pathname.replace(/\/+$/, '');
 
 // When the agent is protected by an API key, open the UI as /agent?api_key=...
 // and every request below carries it as a Bearer header.
@@ -266,9 +293,33 @@ const sendBtn = document.getElementById('send');
 const clearLink = document.getElementById('clear-link');
 
 let isStreaming = false;
+let currentController = null;
 let currentAgentContent = null;
 let renderTimer = null;
 let toolBadgesContainer = null;
+
+function setSendState(state) {
+  sendBtn.setAttribute('data-state', state);
+  if (state === 'generating') {
+    sendBtn.disabled = false;
+    sendBtn.textContent = 'Stop';
+    sendBtn.setAttribute('aria-label', 'Stop generating');
+  } else if (state === 'stopping') {
+    sendBtn.disabled = true;
+    sendBtn.textContent = 'Stopping…';
+    sendBtn.setAttribute('aria-label', 'Stop generating');
+  } else {
+    sendBtn.disabled = false;
+    sendBtn.textContent = 'Send';
+    sendBtn.removeAttribute('aria-label');
+  }
+}
+
+function stopGeneration() {
+  if (!isStreaming || !currentController || sendBtn.getAttribute('data-state') === 'stopping') return;
+  setSendState('stopping');
+  currentController.abort();
+}
 
 input.addEventListener('input', () => {
   input.style.height = 'auto';
@@ -277,7 +328,19 @@ input.addEventListener('input', () => {
 input.addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendMessage(); }
 });
-sendBtn.addEventListener('click', sendMessage);
+sendBtn.addEventListener('click', () => {
+  if (isStreaming) stopGeneration();
+  else sendMessage();
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && isStreaming) {
+    e.preventDefault();
+    stopGeneration();
+  }
+});
+if (window.visualViewport) {
+  window.visualViewport.addEventListener('resize', autoScroll);
+}
 clearLink.addEventListener('click', (e) => {
   e.preventDefault();
   if (confirm('Clear conversation history?')) {
@@ -492,9 +555,10 @@ async function sendMessage() {
   const text = input.value.trim();
   if (!text || isStreaming) return;
 
+  const controller = new AbortController();
+  currentController = controller;
   isStreaming = true;
-  sendBtn.disabled = true;
-  sendBtn.textContent = '...';
+  setSendState('generating');
   input.value = '';
   input.style.height = 'auto';
 
@@ -508,7 +572,8 @@ async function sendMessage() {
     const response = await fetch(BASE_PATH + '/api/chat', {
       method: 'POST',
       headers: agentHeaders(),
-      body: JSON.stringify({message: text, sessionId: sessionId})
+      body: JSON.stringify({message: text, sessionId: sessionId}),
+      signal: controller.signal
     });
     if (!response.ok) throw new Error('HTTP ' + response.status);
 
@@ -566,13 +631,21 @@ async function sendMessage() {
       }
     }
     finalizeAgentContent();
+    if (controller.signal.aborted) {
+      addSystemNotice('Stopped');
+    }
   } catch (err) {
-    addError('Connection error: ' + err.message);
-    finalizeAgentContent();
+    if ((err && err.name === 'AbortError') || controller.signal.aborted) {
+      finalizeAgentContent();
+      addSystemNotice('Stopped');
+    } else {
+      addError('Connection error: ' + err.message);
+      finalizeAgentContent();
+    }
   } finally {
+    currentController = null;
     isStreaming = false;
-    sendBtn.disabled = false;
-    sendBtn.textContent = 'Send';
+    setSendState('idle');
     input.focus();
   }
 }

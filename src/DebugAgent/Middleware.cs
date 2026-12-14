@@ -82,11 +82,15 @@ public static class DebugAgentExtensions
             int.TryParse(section[key], out var n) && n >= 0 ? n : def;
     }
 
+    internal static readonly TimeSpan DefaultSseHeartbeatInterval = TimeSpan.FromSeconds(15);
+
     /// <summary>
-    /// Map the Debug Agent endpoints. Nothing is mapped when <see cref="AgentConfig.Enabled"/>
-    /// is false, so every agent route answers 404. With <see cref="AgentConfig.RuntimeToggle"/>
-    /// the routes stay mapped and <see cref="RuntimeSwitch.Enabled"/> closes the gate instead:
-    /// a closed gate answers 404 first, before CORS, auth and the rate limiter.
+    /// Map the Debug Agent endpoints under <paramref name="basePath"/> (defaults to <see cref="AgentConfig.BasePath"/>).
+    /// <paramref name="basePath"/> only configures the ASP.NET Core routes; the embedded chat page
+    /// (<see cref="ChatPage.Html"/>) reads its base path directly from the browser via <c>window.location.pathname</c>.
+    /// Nothing is mapped when <see cref="AgentConfig.Enabled"/> is false, so every agent route answers 404.
+    /// With <see cref="AgentConfig.RuntimeToggle"/> the routes stay mapped and <see cref="RuntimeSwitch.Enabled"/>
+    /// closes the gate instead: a closed gate answers 404 first, before CORS, auth and the rate limiter.
     /// SSE events: content, tool_start, tool_result, done, error, context_compressed
     /// </summary>
     public static WebApplication MapDebugAgent(this WebApplication app, string? basePath = null)
@@ -167,31 +171,81 @@ public static class DebugAgentExtensions
 
             sid = string.IsNullOrEmpty(sid) ? NewSessionId() : sid;
 
+            if (ctx.RequestAborted.IsCancellationRequested)
+                return;
+
             ctx.Response.ContentType = "text/event-stream";
             ctx.Response.Headers.CacheControl = "no-cache";
             ctx.Response.Headers.Connection = "keep-alive";
 
+            // One cancel flag per request (C1.4): fires when the client disconnects (RequestAborted)
+            // or when any SSE write — including the 15s heartbeat — fails (C1.5).
+            using var requestCts = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted);
+            using var heartbeatStopCts = CancellationTokenSource.CreateLinkedTokenSource(requestCts.Token);
+            var responseClosed = 0;
+
+            void CancelRequest()
+            {
+                try { requestCts.Cancel(); }
+                catch (ObjectDisposedException) { }
+            }
+
+            bool IsCancelled()
+            {
+                try { return Volatile.Read(ref responseClosed) != 0 || requestCts.IsCancellationRequested; }
+                catch (ObjectDisposedException) { return true; }
+            }
+
+            try
+            {
+                await ctx.Response.StartAsync(requestCts.Token).ConfigureAwait(false);
+                await ctx.Response.Body.FlushAsync(requestCts.Token).ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+                CancelRequest();
+                return;
+            }
+
             var sseGate = new object();
             var sseChain = Task.CompletedTask;
-            void SendSse(string payload)
+
+            Task EnqueueSse(string payload)
             {
+                if (IsCancelled())
+                    return Task.CompletedTask;
+
+                var bytes = Encoding.UTF8.GetBytes(payload);
                 lock (sseGate)
                 {
+                    if (IsCancelled())
+                        return Task.CompletedTask;
+
                     sseChain = sseChain.ContinueWith(
                         async _ =>
                         {
+                            if (IsCancelled())
+                                return;
                             try
                             {
-                                await ctx.Response.WriteAsync(payload).ConfigureAwait(false);
-                                await ctx.Response.Body.FlushAsync().ConfigureAwait(false);
+                                await ctx.Response.Body.WriteAsync(bytes, requestCts.Token).ConfigureAwait(false);
+                                await ctx.Response.Body.FlushAsync(requestCts.Token).ConfigureAwait(false);
                             }
-                            catch { /* client disconnected */ }
+                            catch (Exception)
+                            {
+                                // Handle post-disconnect write exceptions so async callbacks never go
+                                // unobserved, and mark this request cancelled (C1.4 / C1.5).
+                                CancelRequest();
+                            }
                         },
                         CancellationToken.None,
                         TaskContinuationOptions.None,
                         TaskScheduler.Default).Unwrap();
+                    return sseChain;
                 }
             }
+
+            void SendSse(string payload) => _ = EnqueueSse(payload);
 
             var callback = new ChatCallback
             {
@@ -212,10 +266,47 @@ public static class DebugAgentExtensions
                 OnComplete = () => SendSse("event: done\ndata: \n\n"),
             };
 
-            await engine.ChatAsync(message, sid, callback, ctx.RequestAborted);
-            Task drain;
-            lock (sseGate) drain = sseChain;
-            await drain;
+            var heartbeatInterval = cfg.SseHeartbeatInterval > TimeSpan.Zero
+                ? cfg.SseHeartbeatInterval
+                : DefaultSseHeartbeatInterval;
+
+            async Task RunHeartbeatAsync()
+            {
+                try
+                {
+                    using var timer = new PeriodicTimer(heartbeatInterval);
+                    while (await timer.WaitForNextTickAsync(heartbeatStopCts.Token).ConfigureAwait(false))
+                    {
+                        await EnqueueSse(": ping\n\n").ConfigureAwait(false);
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    // Normal request completion or client disconnect.
+                }
+                catch (Exception)
+                {
+                    CancelRequest();
+                }
+            }
+
+            var heartbeatTask = RunHeartbeatAsync();
+            try
+            {
+                await engine.ChatAsync(message, sid, callback, requestCts.Token).ConfigureAwait(false);
+            }
+            finally
+            {
+                try { heartbeatStopCts.Cancel(); }
+                catch (ObjectDisposedException) { }
+                await heartbeatTask.ConfigureAwait(false);
+
+                Task drain;
+                lock (sseGate) drain = sseChain;
+                await drain.ConfigureAwait(false);
+
+                Volatile.Write(ref responseClosed, 1);
+            }
         });
 
         // Clear conversation
