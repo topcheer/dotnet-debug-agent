@@ -182,14 +182,15 @@ internal static class AllocProfileState
             };
         }
 
-        // The sampler's own allocations (reading the trace) are not the host's: left out of the sites and counted.
-        static bool IsSelf(string? leaf) => leaf != null && leaf.StartsWith("DebugAgents.", StringComparison.Ordinal);
-        var selfTicks = parsed.Ticks.Where(t => IsSelf(t.LeafFrame)).ToList();
+        // The sampler's own allocations (reading the trace, the array pool's fresh blocks under its frame) are
+        // not the host's: left out of the sites and counted. Judged by any frame of the stack, not the leaf only.
+        static bool IsSelf(AllocTick t) => t.FromSampler || (t.LeafFrame?.StartsWith("DebugAgents.", StringComparison.Ordinal) ?? false);
+        var selfTicks = parsed.Ticks.Where(IsSelf).ToList();
         var selfBytes = selfTicks.Sum(t => (long)t.Bytes);
 
         // Sites: bytes per first (leaf) frame of the allocation's calling stack, most first.
         var sites = parsed.Ticks
-            .Where(t => t.LeafFrame != null && !IsSelf(t.LeafFrame))
+            .Where(t => t.LeafFrame != null && !IsSelf(t))
             .GroupBy(t => t.LeafFrame!)
             .Select(g => new Dictionary<string, object?>
             {

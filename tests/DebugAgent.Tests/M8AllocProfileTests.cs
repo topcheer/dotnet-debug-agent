@@ -339,7 +339,9 @@ public class M8AllocProfileTests
     {
         // EventPipe reuses stack ids during a session. A tick must get the stack its id denoted when the
         // event was written, not the one a later StackBlock put under the same id.
-        var trace = BuildTraceWithRedefinedStackId();
+        var trace = BuildTrace(
+            stacksPerTick: [new[] { 0x1000UL }, new[] { 0x2000UL }],
+            methods: [(0x1000, "A", "Foo"), (0x2000, "B", "Bar")]);
         var parsed = NetTraceParsing.NetTraceParser.ParseAllocationTicks(trace, false);
         Assert.Null(parsed.Error);
         Assert.Equal(2, parsed.TickCount);
@@ -348,9 +350,30 @@ public class M8AllocProfileTests
         Assert.Equal(0, parsed.TicksWithoutStack);
     }
 
+    [Fact]
+    public void a_tick_whose_stack_passes_through_the_sampler_counts_as_the_samplers_own_whatever_its_leaf()
+    {
+        // The array pool hands the trace reader a fresh 64 KB block when the pool is empty: the leaf frame is
+        // System.GC.AllocateUninitializedArray, but the allocation is the sampler's (its frame is deeper in the stack).
+        var trace = BuildTrace(
+            stacksPerTick: [new[] { 0x3000UL, 0x4000UL }],
+            methods: [(0x3000, "System.GC", "AllocateUninitializedArrayWorker"), (0x4000, "DebugAgents.EventPipeTraceSession", "ReadLoopAsync")]);
+        var parsed = NetTraceParsing.NetTraceParser.ParseAllocationTicks(trace, false);
+        Assert.Null(parsed.Error);
+        var tick = Assert.Single(parsed.Ticks);
+        Assert.Equal("System.GC.AllocateUninitializedArrayWorker", tick.LeafFrame);
+        Assert.True(tick.FromSampler);
+
+        var answer = JsonSerializer.SerializeToElement(AllocProfileState.BuildAnswerForTests(parsed, totalBytes: 5_000_000), ToolResultFormatter.JsonOptions);
+        Assert.Empty(answer.GetProperty("sites").EnumerateArray());
+        Assert.Equal(100_000, answer.GetProperty("dotnet").GetProperty("self_bytes_excluded").GetInt64());
+        Assert.Equal(0, answer.GetProperty("dotnet").GetProperty("bytes_attributed").GetInt64());
+    }
+
     // A NetTrace v4 stream: metadata for GCAllocationTick (DotNETRuntime/10) and MethodDCStopVerbose
-    // (Rundown/144); stack id 1 is 0x1000 for the first tick and 0x2000 for the second; the rundown names both.
-    private static byte[] BuildTraceWithRedefinedStackId()
+    // (Rundown/144); stack id 1 is (re)defined before every tick with the given frames; the rundown names the
+    // given method ranges.
+    private static byte[] BuildTrace(ulong[][] stacksPerTick, (ulong Start, string Ns, string Name)[] methods)
     {
         var ms = new MemoryStream();
         var bw = new BinaryWriter(ms, Encoding.ASCII, leaveOpen: true);
@@ -472,25 +495,21 @@ public class M8AllocProfileTests
             var b = new MemoryStream();
             var w = new BinaryWriter(b);
             w.Write(firstId);
-            w.Write((uint)ips.Length);
-            foreach (var ip in ips)
-            {
-                w.Write(8);
-                w.Write(ip);
-            }
+            w.Write(1u);                        // one stack
+            w.Write(checked((uint)(ips.Length * 8))); // its size in bytes
+            foreach (var ip in ips) w.Write(ip);
             return b.ToArray();
         }
 
         Block("MetadataBlock", BlockOf(
             Envelope(1, 0, Metadata(1, "Microsoft-Windows-DotNETRuntime", 10, "GCAllocationTick")),
             Envelope(2, 0, Metadata(2, "Microsoft-Windows-DotNETRuntimeRundown", 144, "MethodDCStopVerbose"))));
-        Block("StackBlock", StackBlock(1, 0x1000));
-        Block("EventBlock", BlockOf(Envelope(1, 1, Tick(100_000))));
-        Block("StackBlock", StackBlock(1, 0x2000));   // the same id, redefined: the stream's second stack
-        Block("EventBlock", BlockOf(Envelope(1, 1, Tick(200_000))));
-        Block("EventBlock", BlockOf(
-            Envelope(2, 0, Method(0x1000, "A", "Foo")),
-            Envelope(2, 0, Method(0x2000, "B", "Bar"))));
+        for (var i = 0; i < stacksPerTick.Length; i++)
+        {
+            Block("StackBlock", StackBlock(1, stacksPerTick[i]));   // the same id, (re)defined before every tick
+            Block("EventBlock", BlockOf(Envelope(1, 1, Tick((ulong)(i + 1) * 100_000))));
+        }
+        Block("EventBlock", BlockOf(methods.Select(m => Envelope(2, 0, Method(m.Start, m.Ns, m.Name))).ToArray()));
         bw.Write((byte)0x01);          // end of stream
         return ms.ToArray();
     }

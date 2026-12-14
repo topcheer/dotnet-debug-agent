@@ -12,8 +12,8 @@ internal sealed record NetTraceSampleResult(
     string? DiagnosticNote,
     string? Error = null);
 
-/// <summary>One allocation tick of the runtime (about one per 100 KB allocated): bytes, type and the first resolved frame.</summary>
-internal sealed record AllocTick(ulong Bytes, string TypeName, int HeapIndex, ulong ObjectSize, string? LeafFrame);
+/// <summary>One allocation tick of the runtime (about one per 100 KB allocated): bytes, type, the first resolved frame, and whether the stack runs through the sampler.</summary>
+internal sealed record AllocTick(ulong Bytes, string TypeName, int HeapIndex, ulong ObjectSize, string? LeafFrame, bool FromSampler = false);
 
 internal sealed record AllocTraceResult(
     int TickCount,
@@ -219,6 +219,18 @@ internal static class NetTraceParsing
             public string? LeafName(ulong[]? ips) =>
                 ips is { Length: > 0 } && TryResolve(ips[0], out var index) ? NamesOf(index).FullName : null;
 
+            /// <summary>True when any frame of the stack is code of this library (the sampler's own allocation).</summary>
+            public bool RunsThroughSampler(ulong[]? ips)
+            {
+                if (ips == null) return false;
+                foreach (var ip in ips)
+                {
+                    if (TryResolve(ip, out var index) && NamesOf(index).FullName.StartsWith("DebugAgents.", StringComparison.Ordinal))
+                        return true;
+                }
+                return false;
+            }
+
             // MethodID(8), ModuleID(8), MethodStartAddress(8), MethodSize(4), Token(4), Flags(4),
             // Namespace(UTF-16Z), MethodName(UTF-16Z), Signature(UTF-16Z)
             private static MethodNames DecodeNames(byte[] data, int offset, int length)
@@ -386,7 +398,7 @@ internal static class NetTraceParsing
                     withoutStack++;
                     unattributed += (long)ticks[i].Bytes;
                 }
-                ticks[i] = ticks[i] with { LeafFrame = leaf };
+                ticks[i] = ticks[i] with { LeafFrame = leaf, FromSampler = model.RunsThroughSampler(tickStacks[i]) };
             }
 
             // The interval the runtime reports: the median allocation amount carried by the ticks
