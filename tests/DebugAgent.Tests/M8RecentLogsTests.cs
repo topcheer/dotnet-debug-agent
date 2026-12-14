@@ -28,9 +28,34 @@ public class M8RecentLogsTests : IDisposable
         Assert.Equal(0, result.GetProperty("returned").GetInt32());
         Assert.Empty(result.GetProperty("entries").EnumerateArray());
         var filters = result.GetProperty("filters");
-        Assert.Equal(50, filters.GetProperty("limit").GetInt32());
+        Assert.Equal(20, filters.GetProperty("limit").GetInt32());
         Assert.Equal(JsonValueKind.Null, filters.GetProperty("level").ValueKind);
         Assert.Contains("AddDebugAgent", result.GetProperty("message").GetString());
+    }
+
+    [Fact]
+    public async Task get_recent_logs_defaults_to_20_entries_when_more_are_buffered()
+    {
+        await using var app = await StartHostAsync();
+        try
+        {
+            var provider = app.Services.GetRequiredService<InMemoryLoggerProvider>();
+            var logger = provider.CreateLogger("MyApp.Bulk");
+            for (var i = 1; i <= 35; i++)
+                logger.LogInformation("entry {Index}", i);
+
+            var res = ContractTool.Call("get_recent_logs");
+            Assert.Equal(35, res.GetProperty("total").GetInt32());
+            Assert.Equal(20, res.GetProperty("returned").GetInt32());
+            Assert.Equal(20, res.GetProperty("filters").GetProperty("limit").GetInt32());
+            Assert.Equal(20, res.GetProperty("entries").GetArrayLength());
+            Assert.Contains("entry 35", res.GetProperty("entries")[0].GetProperty("message").GetString());
+        }
+        finally
+        {
+            await app.StopAsync();
+            AgentContext.ResetForTests();
+        }
     }
 
     [Fact]

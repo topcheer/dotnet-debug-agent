@@ -153,7 +153,7 @@ Query recent application logs captured by the built-in in-memory ring buffer (50
 
 | Tool | Description |
 |------|-------------|
-| `get_recent_logs` | Get recent log entries, newest first (filter by `level`, `source`, `contains`, `since_seconds`, `limit`) |
+| `get_recent_logs` | Get recent log entries, newest first (filter by `level`, `source`, `contains`, `since_seconds`, `limit`; default 20 entries) |
 | `search_logs` | Search log messages by keyword |
 | `get_log_stats` | Log statistics: count by level, top categories, time range |
 | `get_log_levels` | Show configured log levels per category |

@@ -12,13 +12,13 @@ public static class LoggingInspector
 {
     [DebugTool("get_recent_logs", "Recent log entries, newest first, filtered by level, source, text and age (the M8 get_log_buffer contract under this port's name)")]
     public static object GetRecentLogs(
-        [ToolParam("Entries to return, 1 to 200 (default 50)", Required = false)] int limit = 50,
+        [ToolParam("Entries to return, 1 to 200 (default 20)", Required = false)] int limit = 20,
         [ToolParam("Lowest level to return: debug, info, warn, error, fatal (or the .NET names Trace, Debug, Information, Warning, Error, Critical)", Required = false)] string level = "",
         [ToolParam("Only this logger: its category or a dotted prefix of it", Required = false)] string source = "",
         [ToolParam("Only entries whose message holds this text (case-insensitive)", Required = false)] string contains = "",
         [ToolParam("Only entries newer than this many seconds", Required = false)] int since_seconds = 0)
     {
-        var clampedLimit = limit > 0 ? Math.Clamp(limit, 1, 200) : 50;
+        var clampedLimit = limit > 0 ? Math.Clamp(limit, 1, 200) : 20;
         var filters = new Dictionary<string, object?>
         {
             ["level"] = string.IsNullOrEmpty(level) ? null : level,
