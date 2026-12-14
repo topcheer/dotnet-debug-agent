@@ -41,6 +41,9 @@ builder.Services.AddHttpClient("ExternalApi", client =>
 // Background service for cleanup
 builder.Services.AddHostedService<OrderCleanupService>();
 
+// Background service with a steady allocation load (for get_alloc_profile)
+builder.Services.AddHostedService<AllocationLoadService>();
+
 // CORS configuration (for SecurityInspector demo)
 builder.Services.AddCors(opt =>
 {

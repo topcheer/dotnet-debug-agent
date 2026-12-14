@@ -75,12 +75,18 @@ public static class CpuProfileState
             ));
     }
 
-    internal static (bool Started, int DurationInEffect, DateTimeOffset StartedAt, string Backend, string? SamplerNote) StartProfiling(int durationSeconds)
+    internal static (bool Started, string Status, int DurationInEffect, DateTimeOffset StartedAt, string Backend, string? SamplerNote) StartProfiling(int durationSeconds)
     {
         lock (_lock)
         {
             if (_isProfiling)
-                return (false, _activeDurationSeconds, _profileStart, _lastBackend, _lastSamplerNote);
+                return (false, "already_running", _activeDurationSeconds, _profileStart, _lastBackend, _lastSamplerNote);
+
+            // The process has one EventPipe sampling session: get_alloc_profile and this tool take turns.
+            if (ProfilerGate.Current != ProfilerKind.None || !ProfilerGate.TryAcquire(ProfilerKind.Cpu))
+            {
+                return (false, "blocked", durationSeconds, default, _lastBackend, _lastSamplerNote);
+            }
 
             _manualProfiles.Clear();
             _manualSampleCounts.Clear();
@@ -123,7 +129,7 @@ public static class CpuProfileState
 
             _autoStopTimer?.Dispose();
             _autoStopTimer = new Timer(_ => StopProfilingIfGeneration(myGen), null, durationSeconds * 1000, Timeout.Infinite);
-            return (true, durationSeconds, _profileStart, _lastBackend, _lastSamplerNote);
+            return (true, "started", durationSeconds, _profileStart, _lastBackend, _lastSamplerNote);
         }
     }
 
@@ -146,6 +152,7 @@ public static class CpuProfileState
             end = _profileEnd;
             _autoStopTimer?.Dispose();
             _autoStopTimer = null;
+            ProfilerGate.Release(ProfilerKind.Cpu);
 
             samplerToStop = _sampler;
             _sampler = null;
@@ -192,6 +199,7 @@ public static class CpuProfileState
                 end = _profileEnd;
                 _autoStopTimer?.Dispose();
                 _autoStopTimer = null;
+                ProfilerGate.Release(ProfilerKind.Cpu);
 
                 samplerToStop = _sampler;
                 _sampler = null;
@@ -343,6 +351,7 @@ public static class CpuProfileState
     internal static void ResetForTests()
     {
         StopProfiling();
+        ProfilerGate.Release(ProfilerKind.Cpu);
         lock (_lock)
         {
             _pendingStopTask = null;
@@ -456,7 +465,22 @@ public static class CpuProfileInspector
         var duration = Math.Clamp(duration_seconds, 1, 120);
         try
         {
-            var (started, inEffect, startedAt, backend, note) = CpuProfileState.StartProfiling(duration);
+            var (started, status, inEffect, startedAt, backend, note) = CpuProfileState.StartProfiling(duration);
+            if (!started && status == "blocked")
+            {
+                // The process has one EventPipe sampling session and get_alloc_profile holds it right now.
+                return new Dictionary<string, object?>
+                {
+                    ["status"] = "error",
+                    ["active"] = false,
+                    ["duration_seconds"] = duration,
+                    ["started_at"] = null,
+                    ["message"] = null,
+                    ["error"] = "get_alloc_profile is measuring an allocation window; the process has one sampling session. Call start_cpu_profile again once that window has ended.",
+                    ["hint"] = null,
+                };
+            }
+
             if (!started)
             {
                 return new Dictionary<string, object?>

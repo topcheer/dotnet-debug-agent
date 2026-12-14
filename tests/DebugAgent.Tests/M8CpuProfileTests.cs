@@ -185,7 +185,7 @@ public class M8CpuProfileTests
         // Synthetic NetTrace stream whose Trace TypeObject advertises version 99 (minReaderVersion 99).
         var synthetic = BuildSyntheticNetTrace(traceVersion: 99, minReaderVersion: 99);
 
-        var parsed = EventPipeCpuSampler.NetTraceParser.Parse(synthetic, TimeSpan.FromSeconds(1), truncated: false);
+        var parsed = NetTraceParsing.NetTraceParser.Parse(synthetic, TimeSpan.FromSeconds(1), truncated: false);
         Assert.NotNull(parsed.Error);
         Assert.Contains("99", parsed.Error, StringComparison.Ordinal);
         Assert.Contains("NetTrace", parsed.Error, StringComparison.OrdinalIgnoreCase);
@@ -193,7 +193,7 @@ public class M8CpuProfileTests
         Assert.Equal(0, parsed.TotalSamples);
 
         // Also check the bad-magic / unknown FastSerialization signature paths return an error without throwing.
-        var badMagic = EventPipeCpuSampler.NetTraceParser.Parse("NOTTRACE1234567890123456789012345678"u8.ToArray(), TimeSpan.FromSeconds(1), truncated: false);
+        var badMagic = NetTraceParsing.NetTraceParser.Parse("NOTTRACE1234567890123456789012345678"u8.ToArray(), TimeSpan.FromSeconds(1), truncated: false);
         Assert.NotNull(badMagic.Error);
         Assert.Empty(badMagic.Functions);
 
