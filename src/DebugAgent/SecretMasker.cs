@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
@@ -71,13 +72,7 @@ internal static class SecretMasker
     };
 
     // M3 rule 4: value-pattern regexes applied to all strings regardless of key name.
-    private static readonly Regex PemBlockRegex = new(
-        @"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
-        RegexOptions.Compiled);
-
-    private static readonly Regex PemTruncatedRegex = new(
-        @"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*",
-        RegexOptions.Compiled);
+    // PEM private key blocks are masked by RedactPem (one linear pass), not by a regex.
 
     // The leading whitespace is horizontal only ([^\S\r\n]): under Multiline, `^` matches at every
     // line start and `\s*` would also eat the newlines, so a run of blank lines was rescanned from
@@ -210,6 +205,79 @@ internal static class SecretMasker
     }
 
     /// <summary>
+    /// Masks PEM private key blocks in one left-to-right pass. Same meaning as the two regex passes it
+    /// replaces (<c>-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----</c>,
+    /// then <c>-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*</c>): from each BEGIN header the block ends at
+    /// the first END header after it; a BEGIN with no END after it masks everything to the end of the text.
+    /// The lazy block pattern was quadratic on a flood of BEGIN headers: every header restarted the search
+    /// for an END and each search ran to the end of the text (M8 rule R). Returns <paramref name="text"/>
+    /// itself when it holds no private key header.
+    /// </summary>
+    internal static string RedactPem(string text)
+    {
+        if (!text.Contains(PemBeginPrefix, StringComparison.Ordinal)) return text;
+
+        StringBuilder? masked = null;
+        var copied = 0;       // start of the part of text not yet copied to the result
+        var searchFrom = 0;   // where the next BEGIN header is looked for
+        while (true)
+        {
+            var begin = IndexOfPemHeader(text, PemBeginPrefix, searchFrom, out var beginLength);
+            if (begin < 0) break;
+
+            var end = IndexOfPemHeader(text, PemEndPrefix, begin + beginLength, out var endLength);
+            var blockEnd = end >= 0 ? end + endLength : text.Length;
+
+            masked ??= new StringBuilder(text.Length);
+            masked.Append(text, copied, begin - copied);
+            masked.Append(MaskedValue);
+            copied = blockEnd;
+
+            if (end < 0) break; // truncated block: everything to the end is masked, nothing follows
+            searchFrom = blockEnd;
+        }
+
+        if (masked == null) return text;
+        masked.Append(text, copied, text.Length - copied);
+        return masked.ToString();
+    }
+
+    private const string PemBeginPrefix = "-----BEGIN ";
+    private const string PemEndPrefix = "-----END ";
+    private const string PemKeyWords = "PRIVATE KEY";
+    private const string PemDashes = "-----";
+
+    /// <summary>
+    /// First header at or after <paramref name="from"/> that reads <c>prefix + [A-Z0-9 ]* + PRIVATE KEY-----</c>,
+    /// exactly what the old patterns matched: a run of uppercase letters, digits and spaces that ends with
+    /// <c>PRIVATE KEY</c> and is followed by five dashes. Advances one character past a candidate that does
+    /// not validate, so every character is examined a bounded number of times.
+    /// </summary>
+    private static int IndexOfPemHeader(string text, string prefix, int from, out int length)
+    {
+        length = 0;
+        for (var at = text.IndexOf(prefix, from, StringComparison.Ordinal);
+             at >= 0;
+             at = text.IndexOf(prefix, at + 1, StringComparison.Ordinal))
+        {
+            var runStart = at + prefix.Length;
+            var runEnd = runStart;
+            while (runEnd < text.Length && IsPemHeaderChar(text[runEnd])) runEnd++;
+
+            if (runEnd - runStart < PemKeyWords.Length) continue;
+            if (string.Compare(text, runEnd - PemKeyWords.Length, PemKeyWords, 0, PemKeyWords.Length, StringComparison.Ordinal) != 0) continue;
+            if (runEnd + PemDashes.Length > text.Length || !text.AsSpan(runEnd, PemDashes.Length).SequenceEqual(PemDashes)) continue;
+
+            length = runEnd + PemDashes.Length - at;
+            return at;
+        }
+        return -1;
+    }
+
+    private static bool IsPemHeaderChar(char c) =>
+        (c is >= 'A' and <= 'Z') || (c is >= '0' and <= '9') || c == ' ';
+
+    /// <summary>
     /// Redacts secret patterns embedded in arbitrary text (PEM blocks, headers, URI credentials,
     /// sensitive query parameters, connection string secrets, Bearer/Basic tokens, JWTs, secret prefixes).
     /// </summary>
@@ -217,8 +285,7 @@ internal static class SecretMasker
     {
         if (string.IsNullOrEmpty(text)) return text ?? "";
 
-        var result = PemBlockRegex.Replace(text, MaskedValue);
-        result = PemTruncatedRegex.Replace(result, MaskedValue);
+        var result = RedactPem(text);
         result = SensitiveHeaderLineRegex.Replace(result, $"$1{MaskedValue}");
         if (result.Contains("://", StringComparison.Ordinal))
             result = UriPasswordRegex.Replace(result, $"$1{MaskedValue}$3");
