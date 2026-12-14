@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using DebugAgents;
@@ -278,7 +279,7 @@ public class M8AllocProfileTests
             Assert.Equal("MyApp.OrderService.Build", result.GetProperty("sites")[0].GetProperty("function").GetString());
             // truncated keeps its contract meaning (more sites than limit); the unattributed bytes are said in message and dotnet.
             Assert.False(result.GetProperty("truncated").GetBoolean());
-            Assert.Contains("without a calling stack", result.GetProperty("message").GetString());
+            Assert.Contains("without a usable calling stack", result.GetProperty("message").GetString());
             Assert.Contains("200000", result.GetProperty("message").GetString());
             Assert.Equal(2, result.GetProperty("dotnet").GetProperty("ticks_without_stack").GetInt32());
             Assert.Equal(200_000, result.GetProperty("dotnet").GetProperty("bytes_unattributed").GetInt64());
@@ -331,6 +332,167 @@ public class M8AllocProfileTests
         // A small own share: no such note.
         var minor = JsonSerializer.SerializeToElement(AllocProfileState.BuildAnswerForTests(allSelf, totalBytes: 10_000_000), ToolResultFormatter.JsonOptions);
         Assert.DoesNotContain("own sampling mechanism", minor.GetProperty("message").GetString() ?? "");
+    }
+
+    [Fact]
+    public void a_stack_id_redefined_within_the_session_resolves_each_tick_to_the_stack_of_its_time()
+    {
+        // EventPipe reuses stack ids during a session. A tick must get the stack its id denoted when the
+        // event was written, not the one a later StackBlock put under the same id.
+        var trace = BuildTraceWithRedefinedStackId();
+        var parsed = NetTraceParsing.NetTraceParser.ParseAllocationTicks(trace, false);
+        Assert.Null(parsed.Error);
+        Assert.Equal(2, parsed.TickCount);
+        Assert.Equal("A.Foo", parsed.Ticks[0].LeafFrame);
+        Assert.Equal("B.Bar", parsed.Ticks[1].LeafFrame);
+        Assert.Equal(0, parsed.TicksWithoutStack);
+    }
+
+    // A NetTrace v4 stream: metadata for GCAllocationTick (DotNETRuntime/10) and MethodDCStopVerbose
+    // (Rundown/144); stack id 1 is 0x1000 for the first tick and 0x2000 for the second; the rundown names both.
+    private static byte[] BuildTraceWithRedefinedStackId()
+    {
+        var ms = new MemoryStream();
+        var bw = new BinaryWriter(ms, Encoding.ASCII, leaveOpen: true);
+        bw.Write("Nettrace"u8);
+        var sig = "!FastSerialization.1"u8;
+        bw.Write((uint)sig.Length);
+        bw.Write(sig);
+        void Begin(string type)
+        {
+            bw.Write((byte)0x05);
+            bw.Write((byte)0x05);
+            bw.Write((byte)0x01);
+            bw.Write(4u);
+            bw.Write(4u);
+            var name = Encoding.ASCII.GetBytes(type);
+            bw.Write((uint)name.Length);
+            bw.Write(name);
+            bw.Write((byte)0x06);
+        }
+        void End() => bw.Write((byte)0x06);
+        void Block(string type, byte[] body)
+        {
+            Begin(type);
+            bw.Write(body.Length);
+            while (ms.Position % 4 != 0) bw.Write((byte)0);
+            bw.Write(body);
+            End();
+        }
+
+        Begin("Trace");
+        bw.Write(new byte[16]);        // SYSTEMTIME
+        bw.Write(0UL);                 // SyncTimeQPC
+        bw.Write(1_000_000_000UL);     // QPCFreq
+        bw.Write(8u);                  // PointerSize
+        bw.Write(1u);                  // ProcessId
+        bw.Write(1u);                  // NumberOfProcessors
+        bw.Write(1_000_000u);          // ExpectedCPUSamplingRate
+        End();
+
+        static byte[] Utf16Z(string s) => Encoding.Unicode.GetBytes(s + "\0");
+
+        static byte[] Envelope(uint metaId, uint stackId, byte[] payload)
+        {
+            var e = new MemoryStream();
+            var w = new BinaryWriter(e);
+            w.Write(metaId);
+            w.Write(1u);                // sequence
+            w.Write(0xAAAAUL);          // thread id
+            w.Write(0xBBBBUL);          // capture thread id
+            w.Write(0u);                // capture processor
+            w.Write(stackId);
+            w.Write(0UL);               // timestamp
+            w.Write(new byte[32]);      // activity id + related activity id
+            w.Write((uint)payload.Length);
+            w.Write(payload);
+            return e.ToArray();
+        }
+
+        // An uncompressed block: 20-byte header (header size, flags = 0, two timestamps) then the events.
+        static byte[] BlockOf(params byte[][] events)
+        {
+            var b = new MemoryStream();
+            var w = new BinaryWriter(b);
+            w.Write((ushort)20);
+            w.Write((ushort)0);
+            w.Write(new byte[16]);
+            foreach (var e in events) w.Write(e);
+            return b.ToArray();
+        }
+
+        static byte[] Metadata(uint id, string provider, uint eventId, string name)
+        {
+            var p = new MemoryStream();
+            var w = new BinaryWriter(p);
+            w.Write(id);
+            w.Write(Utf16Z(provider));
+            w.Write(eventId);
+            w.Write(Utf16Z(name));
+            w.Write(0UL);               // keywords
+            w.Write(4u);                // version
+            w.Write(5u);                // level
+            return p.ToArray();
+        }
+
+        static byte[] Tick(ulong bytes)
+        {
+            var p = new MemoryStream();
+            var w = new BinaryWriter(p);
+            w.Write((uint)bytes);       // AllocationAmount
+            w.Write(0u);                // AllocationKind
+            w.Write((ushort)1);         // ClrInstanceID
+            w.Write(bytes);             // AllocationAmount64
+            w.Write(0x77UL);            // TypeID
+            w.Write(Utf16Z("System.Byte[]"));
+            w.Write(0u);                // HeapIndex
+            w.Write(0x88UL);            // Address
+            w.Write(64UL);              // ObjectSize (V4)
+            return p.ToArray();
+        }
+
+        static byte[] Method(ulong start, string ns, string name)
+        {
+            var p = new MemoryStream();
+            var w = new BinaryWriter(p);
+            w.Write(0x11UL);            // MethodID
+            w.Write(0x22UL);            // ModuleID
+            w.Write(start);             // MethodStartAddress
+            w.Write(0x10u);             // MethodSize
+            w.Write(0u);                // Token
+            w.Write(0u);                // Flags
+            w.Write(Utf16Z(ns));
+            w.Write(Utf16Z(name));
+            w.Write(Utf16Z(""));        // Signature
+            return p.ToArray();
+        }
+
+        static byte[] StackBlock(uint firstId, params ulong[] ips)
+        {
+            var b = new MemoryStream();
+            var w = new BinaryWriter(b);
+            w.Write(firstId);
+            w.Write((uint)ips.Length);
+            foreach (var ip in ips)
+            {
+                w.Write(8);
+                w.Write(ip);
+            }
+            return b.ToArray();
+        }
+
+        Block("MetadataBlock", BlockOf(
+            Envelope(1, 0, Metadata(1, "Microsoft-Windows-DotNETRuntime", 10, "GCAllocationTick")),
+            Envelope(2, 0, Metadata(2, "Microsoft-Windows-DotNETRuntimeRundown", 144, "MethodDCStopVerbose"))));
+        Block("StackBlock", StackBlock(1, 0x1000));
+        Block("EventBlock", BlockOf(Envelope(1, 1, Tick(100_000))));
+        Block("StackBlock", StackBlock(1, 0x2000));   // the same id, redefined: the stream's second stack
+        Block("EventBlock", BlockOf(Envelope(1, 1, Tick(200_000))));
+        Block("EventBlock", BlockOf(
+            Envelope(2, 0, Method(0x1000, "A", "Foo")),
+            Envelope(2, 0, Method(0x2000, "B", "Bar"))));
+        bw.Write((byte)0x01);          // end of stream
+        return ms.ToArray();
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]

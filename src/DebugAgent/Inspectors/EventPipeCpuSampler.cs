@@ -211,14 +211,13 @@ internal static class NetTraceParsing
                 return names;
             }
 
-            /// <summary>The first (leaf) frame of a stack, resolved through the rundown symbols, or null.</summary>
-            public string? ResolveLeaf(uint stackId)
-            {
-                if (!Stacks.TryGetValue(stackId, out var ips) || ips.Length == 0) return null;
-                return TryResolve(ips[0], out var index) ? NamesOf(index).FullName : null;
-            }
+            // The stack a stack id denotes at this point of the stream. EventPipe reuses stack ids within a
+            // session (a later StackBlock redefines an id), so a stack must be taken when the event is read,
+            // never looked up after the whole trace was loaded.
+            public ulong[]? StackAt(uint stackId) => Stacks.TryGetValue(stackId, out var ips) ? ips : null;
 
-            public bool HasStack(uint stackId) => Stacks.TryGetValue(stackId, out var ips) && ips.Length > 0;
+            public string? LeafName(ulong[]? ips) =>
+                ips is { Length: > 0 } && TryResolve(ips[0], out var index) ? NamesOf(index).FullName : null;
 
             // MethodID(8), ModuleID(8), MethodStartAddress(8), MethodSize(4), Token(4), Flags(4),
             // Namespace(UTF-16Z), MethodName(UTF-16Z), Signature(UTF-16Z)
@@ -244,8 +243,8 @@ internal static class NetTraceParsing
 
         public static NetTraceSampleResult Parse(byte[] data, TimeSpan elapsed, bool truncated, int length)
         {
-            var managedSamples = new List<(ulong ThreadId, uint StackId)>();
-            var externalSamples = new List<(ulong ThreadId, uint StackId)>();
+            var managedSamples = new List<(ulong ThreadId, ulong[]? Stack)>();
+            var externalSamples = new List<(ulong ThreadId, ulong[]? Stack)>();
             var sampledThreads = new HashSet<ulong>();
 
             var model = Load(data, length, truncated, (m, mid, tid, sid, plOff, plLen) =>
@@ -256,16 +255,17 @@ internal static class NetTraceParsing
                 // Event payload: 4-byte ThreadSampleType (1 = External/Wait, 2 = Managed/Running).
                 uint sampleType = plLen >= 4 ? BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(plOff, 4)) : 2u;
                 sampledThreads.Add(tid);
-                if (sampleType == 2u) managedSamples.Add((tid, sid));
-                else externalSamples.Add((tid, sid));
+                var stack = m.StackAt(sid); // now: the id may be redefined later in the stream
+                if (sampleType == 2u) managedSamples.Add((tid, stack));
+                else externalSamples.Add((tid, stack));
             }, out var error);
             if (model == null) return ParseError(error ?? "NetTrace stream could not be read.");
 
             model.IndexMethods();
             var selfCounts = new Dictionary<string, (string ClassName, string MethodName, int Self, int Total)>(StringComparer.Ordinal);
-            foreach (var (_, sid) in managedSamples)
+            foreach (var (_, ips) in managedSamples)
             {
-                if (!model.Stacks.TryGetValue(sid, out var ips) || ips.Length == 0) continue;
+                if (ips == null || ips.Length == 0) continue;
 
                 var resolved = new List<int>(ips.Length);
                 foreach (var ip in ips)
@@ -324,13 +324,16 @@ internal static class NetTraceParsing
         public static AllocTraceResult ParseAllocationTicks(byte[] data, bool truncated, int length)
         {
             var ticks = new List<AllocTick>();
-            var tickStackIds = new List<uint>();
+            var tickStacks = new List<ulong[]?>();
             var heaps = new HashSet<int>();
 
             var model = Load(data, length, truncated, (m, mid, tid, sid, plOff, plLen) =>
             {
                 if (!m.Metadata.TryGetValue(mid, out var info)) return;
                 if (info.Provider != "Microsoft-Windows-DotNETRuntime" || info.EventId != GcAllocationTickEventId) return;
+
+                // The stack as this id denotes right now (ids are reused later in the stream).
+                var stack = m.StackAt(sid);
 
                 // GCAllocationTick_V3: AllocationAmount (u32), AllocationKind (u32), ClrInstanceID (u16),
                 // AllocationAmount64 (u64), TypeID (ptr), TypeName (UTF-16Z), HeapIndex (u32), Address (ptr);
@@ -361,7 +364,7 @@ internal static class NetTraceParsing
 
                 heaps.Add(heapIndex);
                 ticks.Add(new AllocTick(amount64 != 0 ? amount64 : amount32, typeName, heapIndex, objectSize, null));
-                tickStackIds.Add(sid);
+                tickStacks.Add(stack);
             }, out var error);
             if (model == null)
                 return new AllocTraceResult(0, new List<AllocTick>(), null, 0, false, truncated, error ?? "NetTrace stream could not be read.");
@@ -372,7 +375,7 @@ internal static class NetTraceParsing
             long unattributed = 0;
             for (int i = 0; i < ticks.Count; i++)
             {
-                var leaf = model.ResolveLeaf(tickStackIds[i]);
+                var leaf = model.LeafName(tickStacks[i]);
                 if (leaf != null)
                 {
                     withStacks++;

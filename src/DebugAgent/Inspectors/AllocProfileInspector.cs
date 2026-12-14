@@ -224,7 +224,7 @@ internal static class AllocProfileState
         // Ticks the runtime sent without a usable stack: their bytes are in total_bytes but belong to no site.
         if (parsed.TicksWithoutStack > 0 && parsed.HadStacks)
         {
-            notes.Add($"{parsed.TicksWithoutStack} of {parsed.TickCount} allocation ticks came without a calling stack (the runtime did not walk it), so about {parsed.BytesUnattributed} bytes are not attributed to any site; total_bytes is exact.");
+            notes.Add($"{parsed.TicksWithoutStack} of {parsed.TickCount} allocation ticks came without a usable calling stack, so about {parsed.BytesUnattributed} bytes are not attributed to any site; total_bytes is exact.");
         }
 
         // The tool's own share, said at the top level when it dominates the figure.
