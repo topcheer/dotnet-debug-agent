@@ -35,7 +35,13 @@ public class M8AllocProfileTests
         Assert.True(result.GetProperty("available").GetBoolean());
         Assert.Equal(1, result.GetProperty("window_seconds").GetInt32());
         Assert.Matches(@"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}", result.GetProperty("since").GetString() ?? "");
-        Assert.True(result.GetProperty("total_bytes").GetInt64() >= 0);
+        // total_bytes is the host's (and the sampler's) allocation inside the window only: the rundown the runtime
+        // emits when the session stops and the parse of the trace are this tool's own cost and are reported apart.
+        var totalBytes = result.GetProperty("total_bytes").GetInt64();
+        Assert.True(totalBytes >= 0);
+        Assert.True(totalBytes < 16L * 1024 * 1024, $"an idle 1 s window must not count the tool's stop/parse cost: {totalBytes}");
+        var toolOverhead = result.GetProperty("dotnet").GetProperty("tool_overhead_bytes").GetInt64();
+        Assert.True(toolOverhead > 0, "the rundown and parse cost is measured and reported, not hidden");
         Assert.True(result.GetProperty("sampled").GetBoolean());
         Assert.Equal(JsonValueKind.Array, result.GetProperty("sites").ValueKind);
         Assert.Equal(JsonValueKind.False, result.GetProperty("truncated").ValueKind);
@@ -84,6 +90,9 @@ public class M8AllocProfileTests
             Assert.Equal(JsonValueKind.False, result.GetProperty("truncated").ValueKind);
             Assert.Equal(2, result.GetProperty("window_seconds").GetInt32());
             Assert.Equal(tickBytes, result.GetProperty("dotnet").GetProperty("tick_bytes").GetInt32());
+            // The exact total is the process's allocation inside the window; the tool's own stop/parse cost is apart.
+            Assert.True(result.GetProperty("dotnet").GetProperty("tool_overhead_bytes").GetInt64() > 0);
+            Assert.True(result.GetProperty("dotnet").GetProperty("bytes_unattributed").GetInt64() >= 0);
         }
         finally
         {
@@ -198,7 +207,7 @@ public class M8AllocProfileTests
     [Fact]
     public async Task a_failing_parse_releases_the_session_and_reports_error()
     {
-        AllocProfileState.StopAndParseOverrideForTests = (_, _) => throw new InvalidOperationException("boom");
+        AllocProfileState.StopAndParseOverrideForTests = (_, _, _) => throw new InvalidOperationException("boom");
         try
         {
             var result = JsonSerializer.SerializeToElement(await AllocProfileInspector.GetAllocProfile(1, 20), ToolResultFormatter.JsonOptions);
@@ -243,6 +252,87 @@ public class M8AllocProfileTests
     // Four distinct allocation sites (one 64 KB array each per round, allocated inside the helper itself so
     // the helper's frame is the leaf of the tick's stack), about 20 MB/s in total: faster, and the runtime's
     // EventPipe buffer overflows and drops ticks.
+    [Fact]
+    public async Task ticks_without_a_stack_are_reported_not_silently_dropped()
+    {
+        AllocProfileState.StopAndParseOverrideForTests = (_, _, _) => new AllocTraceResult(
+            TickCount: 3,
+            Ticks:
+            [
+                new AllocTick(100_000, "System.Byte[]", 0, 0, null),
+                new AllocTick(100_000, "System.Byte[]", 0, 0, null),
+                new AllocTick(50_000, "System.String", 0, 0, "MyApp.OrderService.Build"),
+            ],
+            TickBytes: 100_000,
+            HeapCount: 1,
+            HadStacks: true,
+            Truncated: false,
+            Error: null,
+            TicksWithoutStack: 2,
+            BytesUnattributed: 200_000);
+        try
+        {
+            var result = JsonSerializer.SerializeToElement(await AllocProfileInspector.GetAllocProfile(1, 20), ToolResultFormatter.JsonOptions);
+            Assert.Equal(JsonValueKind.Null, result.GetProperty("error").ValueKind);
+            Assert.Equal(1, result.GetProperty("sites").GetArrayLength());
+            Assert.Equal("MyApp.OrderService.Build", result.GetProperty("sites")[0].GetProperty("function").GetString());
+            // truncated keeps its contract meaning (more sites than limit); the unattributed bytes are said in message and dotnet.
+            Assert.False(result.GetProperty("truncated").GetBoolean());
+            Assert.Contains("without a calling stack", result.GetProperty("message").GetString());
+            Assert.Contains("200000", result.GetProperty("message").GetString());
+            Assert.Equal(2, result.GetProperty("dotnet").GetProperty("ticks_without_stack").GetInt32());
+            Assert.Equal(200_000, result.GetProperty("dotnet").GetProperty("bytes_unattributed").GetInt64());
+            Assert.Equal(50_000, result.GetProperty("dotnet").GetProperty("bytes_attributed").GetInt64());
+            Assert.True(result.GetProperty("dotnet").GetProperty("stacks_missing").GetBoolean());
+        }
+        finally
+        {
+            AllocProfileState.StopAndParseOverrideForTests = null;
+        }
+    }
+
+    [Fact]
+    public async Task the_samplers_own_share_is_called_out_when_it_dominates_total_bytes()
+    {
+        var allSelf = new AllocTraceResult(
+            TickCount: 2,
+            Ticks:
+            [
+                new AllocTick(100_000, "System.Byte[]", 0, 0, "DebugAgents.EventPipeTraceSession.ReadLoopAsync"),
+                new AllocTick(100_000, "System.Byte[]", 0, 0, "DebugAgents.EventPipeTraceSession.ReadLoopAsync"),
+            ],
+            TickBytes: 100_000,
+            HeapCount: 1,
+            HadStacks: true,
+            Truncated: false,
+            Error: null);
+
+        // End to end: every tick is the sampler's own, sites stay empty and the message says so.
+        AllocProfileState.StopAndParseOverrideForTests = (_, _, _) => allSelf;
+        try
+        {
+            var result = JsonSerializer.SerializeToElement(await AllocProfileInspector.GetAllocProfile(1, 20), ToolResultFormatter.JsonOptions);
+            Assert.Equal(200_000, result.GetProperty("dotnet").GetProperty("self_bytes_excluded").GetInt64());
+            Assert.Empty(result.GetProperty("sites").EnumerateArray());
+            Assert.Contains("came from the debug agent's own trace reading", result.GetProperty("message").GetString());
+        }
+        finally
+        {
+            AllocProfileState.StopAndParseOverrideForTests = null;
+        }
+
+        // More than half of total_bytes: said at the top level, with the numbers.
+        var dominated = JsonSerializer.SerializeToElement(AllocProfileState.BuildAnswerForTests(allSelf, totalBytes: 300_000), ToolResultFormatter.JsonOptions);
+        var message = dominated.GetProperty("message").GetString()!;
+        Assert.Contains("this tool's own sampling mechanism", message);
+        Assert.Contains("200000", message);
+        Assert.Contains("300000", message);
+
+        // A small own share: no such note.
+        var minor = JsonSerializer.SerializeToElement(AllocProfileState.BuildAnswerForTests(allSelf, totalBytes: 10_000_000), ToolResultFormatter.JsonOptions);
+        Assert.DoesNotContain("own sampling mechanism", minor.GetProperty("message").GetString() ?? "");
+    }
+
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static long M8AllocBurst(Task until)
     {

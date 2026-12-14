@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using System.IO.Pipes;
 using System.Net.Sockets;
@@ -158,13 +159,15 @@ internal sealed class EventPipeTraceSession : IDisposable
 
     /// <summary>
     /// Stops the session (rundown flushes method symbols), waits for the trace stream to end and returns the
-    /// bytes read. Always disposes the session, whatever happens.
+    /// trace as a buffer rented from <see cref="ArrayPool{Byte}.Shared" (the first <c>Length</c> bytes are the
+    /// trace; return it with <see cref="ReturnTrace"/> after parsing). Always disposes the session.
     /// </summary>
-    internal (byte[] Bytes, bool Truncated) StopAndCollect(CancellationToken cancellationToken = default)
+    internal (byte[] Bytes, int Length, bool Truncated) StopAndCollect(CancellationToken cancellationToken = default)
     {
         if (Interlocked.Exchange(ref _stopped, 1) != 0)
-            return (Array.Empty<byte>(), _overflowed);
+            return (Array.Empty<byte>(), 0, _overflowed);
 
+        (byte[] Bytes, int Length, bool Truncated)? collected = null;
         try
         {
             try
@@ -187,6 +190,9 @@ internal sealed class EventPipeTraceSession : IDisposable
                 try { _traceStream.Dispose(); } catch { }
                 try { _readerTask.Wait(TimeSpan.FromMilliseconds(500)); } catch { }
             }
+
+            // The blocks are handed to the caller before Dispose() returns whatever is left to the pool.
+            collected = Assemble();
         }
         catch
         {
@@ -197,21 +203,35 @@ internal sealed class EventPipeTraceSession : IDisposable
             Dispose();
         }
 
+        return collected ?? (Array.Empty<byte>(), 0, _overflowed);
+    }
+
+    private (byte[] Bytes, int Length, bool Truncated) Assemble()
+    {
         lock (_blocks)
         {
-            var bytes = new byte[_bufferedBytes];
+            var length = (int)Math.Min(_bufferedBytes, int.MaxValue);
+            var bytes = length == 0 ? Array.Empty<byte>() : ArrayPool<byte>.Shared.Rent(length);
             int offset = 0;
-            foreach (var (block, length) in _blocks)
+            foreach (var (block, blockLength) in _blocks)
             {
-                Buffer.BlockCopy(block, 0, bytes, offset, length);
-                offset += length;
+                if (offset < length)
+                    Buffer.BlockCopy(block, 0, bytes, offset, Math.Min(blockLength, length - offset));
+                offset += blockLength;
+                ArrayPool<byte>.Shared.Return(block);
             }
 
             var truncated = _overflowed;
             _blocks.Clear();
             _bufferedBytes = 0;
-            return (bytes, truncated);
+            return (bytes, length, truncated);
         }
+    }
+
+    /// <summary>Returns a trace buffer obtained from <see cref="StopAndCollect"/> to the pool.</summary>
+    internal static void ReturnTrace(byte[] buffer)
+    {
+        if (buffer.Length > 0) ArrayPool<byte>.Shared.Return(buffer);
     }
 
     public void Dispose()
@@ -220,6 +240,12 @@ internal sealed class EventPipeTraceSession : IDisposable
         try { _readerCts.Cancel(); } catch { }
         try { _traceStream.Dispose(); } catch { }
         try { _readerCts.Dispose(); } catch { }
+        lock (_blocks)
+        {
+            foreach (var (block, _) in _blocks) ArrayPool<byte>.Shared.Return(block);
+            _blocks.Clear();
+            _bufferedBytes = 0;
+        }
         Interlocked.Decrement(ref _activeSessions);
     }
 
@@ -229,11 +255,29 @@ internal sealed class EventPipeTraceSession : IDisposable
         {
             while (!_readerCts.IsCancellationRequested)
             {
-                var block = new byte[BlockSize];
-                int read = await _traceStream.ReadAsync(block, 0, BlockSize, _readerCts.Token).ConfigureAwait(false);
-                if (read <= 0) break;
+                var block = ArrayPool<byte>.Shared.Rent(BlockSize);
+                int read;
+                try
+                {
+                    read = await _traceStream.ReadAsync(block, 0, BlockSize, _readerCts.Token).ConfigureAwait(false);
+                }
+                catch
+                {
+                    ArrayPool<byte>.Shared.Return(block);
+                    throw;
+                }
+                if (read <= 0)
+                {
+                    ArrayPool<byte>.Shared.Return(block);
+                    break;
+                }
                 lock (_blocks)
                 {
+                    if (Volatile.Read(ref _disposed) != 0)
+                    {
+                        ArrayPool<byte>.Shared.Return(block);
+                        break;
+                    }
                     if (_bufferedBytes + read <= MaxTraceBytes)
                     {
                         _blocks.Add((block, read));
@@ -242,6 +286,7 @@ internal sealed class EventPipeTraceSession : IDisposable
                     else
                     {
                         _overflowed = true;
+                        ArrayPool<byte>.Shared.Return(block);
                     }
                 }
             }

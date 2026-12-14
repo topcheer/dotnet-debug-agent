@@ -22,7 +22,9 @@ internal sealed record AllocTraceResult(
     int HeapCount,
     bool HadStacks,
     bool Truncated,
-    string? Error);
+    string? Error,
+    int TicksWithoutStack = 0,
+    long BytesUnattributed = 0);
 
 /// <summary>
 /// The CPU sampling profile over the process's EventPipe session: <c>Microsoft-DotNETCore-SampleProfiler</c>
@@ -54,21 +56,28 @@ internal sealed class EventPipeCpuSampler
 
     public NetTraceSampleResult StopAndParse(TimeSpan elapsed, CancellationToken cancellationToken = default)
     {
-        var (bytes, truncated) = _session.StopAndCollect(cancellationToken);
-        if (bytes.Length == 0)
-        {
-            const string err = "EventPipe stream produced no trace bytes.";
-            return new NetTraceSampleResult(0, 0, 0, 0, new List<FunctionProfile>(), err, Error: err);
-        }
-
+        var (bytes, length, truncated) = _session.StopAndCollect(cancellationToken);
         try
         {
-            return NetTraceParsing.NetTraceParser.Parse(bytes, elapsed, truncated);
+            if (length == 0)
+            {
+                const string err = "EventPipe stream produced no trace bytes.";
+                return new NetTraceSampleResult(0, 0, 0, 0, new List<FunctionProfile>(), err, Error: err);
+            }
+
+            try
+            {
+                return NetTraceParsing.NetTraceParser.Parse(bytes, elapsed, truncated, length);
+            }
+            catch (Exception ex)
+            {
+                var err = $"NetTrace parse failed: {ex.Message}";
+                return new NetTraceSampleResult(0, 0, 0, 0, new List<FunctionProfile>(), err, Error: err);
+            }
         }
-        catch (Exception ex)
+        finally
         {
-            var err = $"NetTrace parse failed: {ex.Message}";
-            return new NetTraceSampleResult(0, 0, 0, 0, new List<FunctionProfile>(), err, Error: err);
+            EventPipeTraceSession.ReturnTrace(bytes);
         }
     }
 }
@@ -88,33 +97,37 @@ internal static class EventPipeAllocSampler
     public static bool TryStart(out EventPipeTraceSession? session, out string? unavailableReason) =>
         EventPipeTraceSession.TryStart(Providers, out session, out unavailableReason);
 
-    /// <summary>Stops the session (rundown) and returns the trace bytes; the session is disposed whatever happens.</summary>
-    public static (byte[] Bytes, bool Truncated) Collect(EventPipeTraceSession session, CancellationToken cancellationToken = default) =>
+    /// <summary>Stops the session (rundown) and returns the pooled trace buffer; the session is disposed whatever happens.</summary>
+    public static (byte[] Bytes, int Length, bool Truncated) Collect(EventPipeTraceSession session, CancellationToken cancellationToken = default) =>
         session.StopAndCollect(cancellationToken);
 
-    public static AllocTraceResult Parse(byte[] bytes, bool truncated)
+    public static AllocTraceResult Parse(byte[] bytes, int length, bool truncated)
     {
-        if (bytes.Length == 0)
-        {
-            const string err = "EventPipe stream produced no trace bytes.";
-            return new AllocTraceResult(0, new List<AllocTick>(), null, 0, false, truncated, err);
-        }
-
         try
         {
-            return NetTraceParsing.NetTraceParser.ParseAllocationTicks(bytes, truncated);
+            if (length == 0)
+            {
+                const string err = "EventPipe stream produced no trace bytes.";
+                return new AllocTraceResult(0, new List<AllocTick>(), null, 0, false, truncated, err);
+            }
+
+            return NetTraceParsing.NetTraceParser.ParseAllocationTicks(bytes, truncated, length);
         }
         catch (Exception ex)
         {
             return new AllocTraceResult(0, new List<AllocTick>(), null, 0, false, truncated, $"NetTrace parse failed: {ex.Message}");
         }
     }
+
+    /// <summary>Returns the trace buffer of <see cref="Collect"/> to the pool (call after <see cref="Parse"/>, also when it threw).</summary>
+    public static void ReturnTrace(byte[] bytes) => EventPipeTraceSession.ReturnTrace(bytes);
 }
 
 /// <summary>
 /// Minimal NetTrace v4 (FastSerialization) reader: loads metadata, stacks and rundown method symbols once and
 /// feeds every event to the caller; <see cref="NetTraceParser.Parse"/> aggregates SampleProfiler CPU samples and
-/// <see cref="NetTraceParser.ParseAllocationTicks"/> aggregates GC allocation ticks. Unsupported formats return an error.
+/// <see cref="NetTraceParser.ParseAllocationTicks"/> aggregates GC allocation ticks. Method names are decoded
+/// lazily, only for the frames a stack actually refers to. Unsupported formats return an error.
 /// </summary>
 internal static class NetTraceParsing
 {
@@ -126,15 +139,29 @@ internal static class NetTraceParsing
         private const uint GcAllocationTickEventId = 10;     // GCAllocationTick_V3 / V4
 
         private readonly record struct MetadataInfo(string Provider, uint EventId, uint Version);
-        private readonly record struct MethodRange(ulong Start, ulong End, string ClassName, string MethodName, string FullName);
+
+        // A method's code range and where its names sit in the trace; the names are decoded on first use.
+        private readonly record struct MethodEntry(ulong Start, ulong End, int PayloadOffset, int PayloadLength);
+
+        private readonly record struct MethodNames(string ClassName, string MethodName, string FullName);
 
         private sealed class TraceModel
         {
+            public readonly byte[] Data;
+            public readonly int Limit;
             public readonly Dictionary<uint, MetadataInfo> Metadata = new();
             public readonly Dictionary<uint, ulong[]> Stacks = new();
-            public readonly List<MethodRange> Methods = new();
+            public readonly List<MethodEntry> Methods = new();
+            private readonly Dictionary<int, MethodNames> _names = new();
             public int PtrSize = 8;
             public bool Truncated;
+
+            public TraceModel(byte[] data, int limit, bool truncated)
+            {
+                Data = data;
+                Limit = limit;
+                Truncated = truncated;
+            }
 
             public void IndexMethods() => Methods.Sort((a, b) =>
             {
@@ -142,7 +169,7 @@ internal static class NetTraceParsing
                 return cmp != 0 ? cmp : b.End.CompareTo(a.End);
             });
 
-            public bool TryResolve(ulong ip, out MethodRange found)
+            public bool TryResolve(ulong ip, out int index)
             {
                 int lo = 0, hi = Methods.Count - 1, idx = -1;
                 while (lo <= hi)
@@ -164,35 +191,64 @@ internal static class NetTraceParsing
                     var candidate = Methods[idx];
                     if (ip >= candidate.Start && ip < candidate.End)
                     {
-                        found = candidate;
+                        index = idx;
                         return true;
                     }
                     if (ip - candidate.Start > 0x100000) break;
                     idx--;
                 }
 
-                found = default;
+                index = -1;
                 return false;
+            }
+
+            public MethodNames NamesOf(int index)
+            {
+                if (_names.TryGetValue(index, out var names)) return names;
+                var entry = Methods[index];
+                names = DecodeNames(Data, entry.PayloadOffset, entry.PayloadLength);
+                _names[index] = names;
+                return names;
             }
 
             /// <summary>The first (leaf) frame of a stack, resolved through the rundown symbols, or null.</summary>
             public string? ResolveLeaf(uint stackId)
             {
                 if (!Stacks.TryGetValue(stackId, out var ips) || ips.Length == 0) return null;
-                return TryResolve(ips[0], out var m) ? m.FullName : null;
+                return TryResolve(ips[0], out var index) ? NamesOf(index).FullName : null;
+            }
+
+            public bool HasStack(uint stackId) => Stacks.TryGetValue(stackId, out var ips) && ips.Length > 0;
+
+            // MethodID(8), ModuleID(8), MethodStartAddress(8), MethodSize(4), Token(4), Flags(4),
+            // Namespace(UTF-16Z), MethodName(UTF-16Z), Signature(UTF-16Z)
+            private static MethodNames DecodeNames(byte[] data, int offset, int length)
+            {
+                int q = offset + 16;
+                int end = offset + length;
+                ulong startAddr = BinaryPrimitives.ReadUInt64LittleEndian(data.AsSpan(q, 8)); q += 8;
+                uint size = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(q, 4)); q += 4;
+                q += 8; // token + flags
+                string ns = ReadUtf16Z(data, ref q, end);
+                string methodName = ReadUtf16Z(data, ref q, end);
+                string full = string.IsNullOrEmpty(ns) ? methodName : $"{ns}.{methodName}";
+                return new MethodNames(ns, methodName, full);
             }
         }
 
         private static NetTraceSampleResult ParseError(string message) =>
             new(0, 0, 0, 0, new List<FunctionProfile>(), message, Error: message);
 
-        public static NetTraceSampleResult Parse(byte[] data, TimeSpan elapsed, bool truncated)
+        public static NetTraceSampleResult Parse(byte[] data, TimeSpan elapsed, bool truncated) =>
+            Parse(data, elapsed, truncated, data.Length);
+
+        public static NetTraceSampleResult Parse(byte[] data, TimeSpan elapsed, bool truncated, int length)
         {
             var managedSamples = new List<(ulong ThreadId, uint StackId)>();
             var externalSamples = new List<(ulong ThreadId, uint StackId)>();
             var sampledThreads = new HashSet<ulong>();
 
-            var model = Load(data, truncated, (m, mid, tid, sid, plOff, plLen) =>
+            var model = Load(data, length, truncated, (m, mid, tid, sid, plOff, plLen) =>
             {
                 if (!m.Metadata.TryGetValue(mid, out var info)) return;
                 if (info.Provider != "Microsoft-DotNETCore-SampleProfiler") return;
@@ -211,29 +267,31 @@ internal static class NetTraceParsing
             {
                 if (!model.Stacks.TryGetValue(sid, out var ips) || ips.Length == 0) continue;
 
-                var resolved = new List<MethodRange>(ips.Length);
+                var resolved = new List<int>(ips.Length);
                 foreach (var ip in ips)
                 {
-                    if (model.TryResolve(ip, out var m))
-                        resolved.Add(m);
+                    if (model.TryResolve(ip, out var index))
+                        resolved.Add(index);
                 }
                 if (resolved.Count == 0) continue;
 
                 // Leaf frame is index 0; attribute self time to leaf and total time once per unique frame on the stack.
-                var leaf = resolved[0];
-                if (selfCounts.TryGetValue(leaf.FullName, out var leafEntry))
-                    selfCounts[leaf.FullName] = (leafEntry.ClassName, leafEntry.MethodName, leafEntry.Self + 1, leafEntry.Total);
+                var leafNames = model.NamesOf(resolved[0]);
+                var leafKey = leafNames.FullName;
+                if (selfCounts.TryGetValue(leafKey, out var leafEntry))
+                    selfCounts[leafKey] = (leafEntry.ClassName, leafEntry.MethodName, leafEntry.Self + 1, leafEntry.Total);
                 else
-                    selfCounts[leaf.FullName] = (leaf.ClassName, leaf.MethodName, 1, 0);
+                    selfCounts[leafKey] = (leafNames.ClassName, leafNames.MethodName, 1, 0);
 
                 var seenOnStack = new HashSet<string>(StringComparer.Ordinal);
-                foreach (var frame in resolved)
+                foreach (var index in resolved)
                 {
-                    if (!seenOnStack.Add(frame.FullName)) continue;
-                    if (selfCounts.TryGetValue(frame.FullName, out var entry))
-                        selfCounts[frame.FullName] = (entry.ClassName, entry.MethodName, entry.Self, entry.Total + 1);
+                    var names = model.NamesOf(index);
+                    if (!seenOnStack.Add(names.FullName)) continue;
+                    if (selfCounts.TryGetValue(names.FullName, out var entry))
+                        selfCounts[names.FullName] = (entry.ClassName, entry.MethodName, entry.Self, entry.Total + 1);
                     else
-                        selfCounts[frame.FullName] = (frame.ClassName, frame.MethodName, 0, 1);
+                        selfCounts[names.FullName] = (names.ClassName, names.MethodName, 0, 1);
                 }
             }
 
@@ -260,13 +318,16 @@ internal static class NetTraceParsing
                 DiagnosticNote: note);
         }
 
-        public static AllocTraceResult ParseAllocationTicks(byte[] data, bool truncated)
+        public static AllocTraceResult ParseAllocationTicks(byte[] data, bool truncated) =>
+            ParseAllocationTicks(data, truncated, data.Length);
+
+        public static AllocTraceResult ParseAllocationTicks(byte[] data, bool truncated, int length)
         {
             var ticks = new List<AllocTick>();
             var tickStackIds = new List<uint>();
             var heaps = new HashSet<int>();
 
-            var model = Load(data, truncated, (m, mid, tid, sid, plOff, plLen) =>
+            var model = Load(data, length, truncated, (m, mid, tid, sid, plOff, plLen) =>
             {
                 if (!m.Metadata.TryGetValue(mid, out var info)) return;
                 if (info.Provider != "Microsoft-Windows-DotNETRuntime" || info.EventId != GcAllocationTickEventId) return;
@@ -307,10 +368,21 @@ internal static class NetTraceParsing
 
             model.IndexMethods();
             int withStacks = 0;
+            int withoutStack = 0;
+            long unattributed = 0;
             for (int i = 0; i < ticks.Count; i++)
             {
                 var leaf = model.ResolveLeaf(tickStackIds[i]);
-                if (leaf != null) withStacks++;
+                if (leaf != null)
+                {
+                    withStacks++;
+                }
+                else
+                {
+                    // Either the runtime attached no stack to the tick, or its frames are not in the rundown.
+                    withoutStack++;
+                    unattributed += (long)ticks[i].Bytes;
+                }
                 ticks[i] = ticks[i] with { LeafFrame = leaf };
             }
 
@@ -330,16 +402,18 @@ internal static class NetTraceParsing
                 HeapCount: heaps.Count,
                 HadStacks: withStacks > 0,
                 Truncated: model.Truncated,
-                Error: null);
+                Error: null,
+                TicksWithoutStack: withoutStack,
+                BytesUnattributed: unattributed);
         }
 
         private delegate void EventVisitor(TraceModel model, uint metaId, ulong threadId, uint stackId, int payloadOffset, int payloadLength);
 
         /// <summary>Reads the FastSerialization stream: metadata, stacks and method symbols into the model, every event to <paramref name="onEvent"/>.</summary>
-        private static TraceModel? Load(byte[] data, bool truncated, EventVisitor onEvent, out string? error)
+        private static TraceModel? Load(byte[] data, int limit, bool truncated, EventVisitor onEvent, out string? error)
         {
             error = null;
-            if (data.Length < 32 || Encoding.ASCII.GetString(data, 0, 8) != "Nettrace")
+            if (limit < 32 || Encoding.ASCII.GetString(data, 0, 8) != "Nettrace")
             {
                 error = "Unsupported or invalid NetTrace stream: missing 'Nettrace' magic header (only NetTrace v4 is supported).";
                 return null;
@@ -348,7 +422,7 @@ internal static class NetTraceParsing
             int pos = 8;
             uint sigLen = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(pos, 4));
             pos += 4;
-            if (sigLen == 0 || pos + sigLen > data.Length)
+            if (sigLen == 0 || pos + sigLen > limit)
             {
                 error = "Truncated FastSerialization signature in NetTrace stream.";
                 return null;
@@ -361,10 +435,10 @@ internal static class NetTraceParsing
             }
             pos += (int)sigLen;
 
-            var model = new TraceModel { Truncated = truncated };
+            var model = new TraceModel(data, limit, truncated);
             bool sawTraceHeader = false;
 
-            while (pos < data.Length)
+            while (pos < limit)
             {
                 byte tag = data[pos++];
                 if (tag == 0x01) break; // NullReference marks end of stream
@@ -373,14 +447,14 @@ internal static class NetTraceParsing
                     error = $"Unexpected FastSerialization object tag 0x{tag:X2} at offset {pos - 1}.";
                     return null;
                 }
-                if (pos + 2 > data.Length || data[pos] != 0x05 || data[pos + 1] != 0x01)
+                if (pos + 2 > limit || data[pos] != 0x05 || data[pos + 1] != 0x01)
                 {
                     error = $"Malformed FastSerialization TypeObject header at offset {pos}.";
                     return null;
                 }
                 pos += 2;
 
-                if (pos + 12 > data.Length)
+                if (pos + 12 > limit)
                 {
                     error = "Truncated NetTrace TypeObject version header.";
                     return null;
@@ -388,14 +462,14 @@ internal static class NetTraceParsing
                 uint version = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(pos, 4)); pos += 4;
                 uint minReaderVersion = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(pos, 4)); pos += 4;
                 int nameLen = BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(pos, 4)); pos += 4;
-                if (nameLen < 0 || pos + nameLen >= data.Length)
+                if (nameLen < 0 || pos + nameLen >= limit)
                 {
                     error = "Truncated NetTrace TypeObject name.";
                     return null;
                 }
                 var typeName = Encoding.ASCII.GetString(data, pos, nameLen);
                 pos += nameLen;
-                if (pos >= data.Length || data[pos++] != 0x06)
+                if (pos >= limit || data[pos++] != 0x06)
                 {
                     error = $"Missing EndObject marker for TypeObject '{typeName}'.";
                     return null;
@@ -408,7 +482,7 @@ internal static class NetTraceParsing
                         error = $"Unsupported NetTrace format version {version} (minReaderVersion={minReaderVersion}); this parser only supports NetTrace v{SupportedNetTraceVersion}.";
                         return null;
                     }
-                    if (pos + 48 > data.Length)
+                    if (pos + 48 > limit)
                     {
                         error = "Truncated NetTrace Trace header.";
                         return null;
@@ -430,15 +504,15 @@ internal static class NetTraceParsing
                         error = $"Unsupported NetTrace block '{typeName}' version {version} (minReaderVersion={minReaderVersion}); this parser only supports NetTrace v{SupportedNetTraceVersion}.";
                         return null;
                     }
-                    if (pos + 4 > data.Length) break;
+                    if (pos + 4 > limit) break;
                     int blockSize = BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(pos, 4)); pos += 4;
                     pos += (-pos) & 3; // 4-byte alignment before block payload
-                    if (blockSize < 0 || pos + blockSize > data.Length) break;
-                    ParseBlock(model, typeName, data, pos, blockSize, onEvent);
+                    if (blockSize < 0 || pos + blockSize > limit) break;
+                    ParseBlock(model, typeName, pos, blockSize, onEvent);
                     pos += blockSize;
                 }
 
-                if (pos >= data.Length || data[pos++] != 0x06) break; // EndObject (object)
+                if (pos >= limit || data[pos++] != 0x06) break; // EndObject (object)
             }
 
             if (!sawTraceHeader)
@@ -449,8 +523,9 @@ internal static class NetTraceParsing
             return model;
         }
 
-        private static void ParseBlock(TraceModel model, string blockType, byte[] data, int offset, int length, EventVisitor onEvent)
+        private static void ParseBlock(TraceModel model, string blockType, int offset, int length, EventVisitor onEvent)
         {
+            var data = model.Data;
             switch (blockType)
             {
                 case "MetadataBlock":
@@ -503,25 +578,18 @@ internal static class NetTraceParsing
                 case "EventBlock":
                     WalkEvents(data, offset, length, (mid, tid, sid, plOff, plLen) =>
                     {
-                        // Rundown method symbols (MethodLoadVerbose / MethodDCStopVerbose) feed the resolver.
+                        // Rundown method symbols (MethodLoadVerbose / MethodDCStopVerbose) feed the resolver;
+                        // their names are decoded later, only for frames a stack refers to.
                         if (model.Metadata.TryGetValue(mid, out var info)
                             && (info.Provider == "Microsoft-Windows-DotNETRuntime" || info.Provider == "Microsoft-Windows-DotNETRuntimeRundown")
                             && (info.EventId == MethodLoadVerboseEventId || info.EventId == MethodDcStopVerboseEventId)
                             && plLen >= 36)
                         {
-                            // MethodID(8), ModuleID(8), MethodStartAddress(8), MethodSize(4), Token(4), Flags(4),
-                            // Namespace(UTF-16Z), MethodName(UTF-16Z), Signature(UTF-16Z)
                             int q = plOff + 16;
-                            int end = plOff + plLen;
                             ulong startAddr = BinaryPrimitives.ReadUInt64LittleEndian(data.AsSpan(q, 8)); q += 8;
                             uint size = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(q, 4)); q += 4;
-                            q += 8; // token + flags
-                            if (startAddr == 0 || size == 0 || q >= end) return;
-                            string ns = ReadUtf16Z(data, ref q, end);
-                            string methodName = ReadUtf16Z(data, ref q, end);
-                            if (string.IsNullOrEmpty(methodName)) return;
-                            string full = string.IsNullOrEmpty(ns) ? methodName : $"{ns}.{methodName}";
-                            model.Methods.Add(new MethodRange(startAddr, startAddr + size, ns, methodName, full));
+                            if (startAddr != 0 && size != 0)
+                                model.Methods.Add(new MethodEntry(startAddr, startAddr + size, plOff, plLen));
                             return;
                         }
 

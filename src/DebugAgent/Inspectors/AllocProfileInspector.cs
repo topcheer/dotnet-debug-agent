@@ -25,7 +25,7 @@ internal static class AllocProfileState
     internal static bool IsMeasuring => Volatile.Read(ref _measuring) == 1;
 
     /// <summary>Replaces the parse step in tests (to exercise a failing parse without leaking a session).</summary>
-    internal static Func<byte[], bool, AllocTraceResult>? StopAndParseOverrideForTests;
+    internal static Func<byte[], int, bool, AllocTraceResult>? StopAndParseOverrideForTests;
 
     internal static void ResetForTests()
     {
@@ -54,6 +54,10 @@ internal static class AllocProfileState
             ["tick_count"] = 0,
             ["heap_count"] = 0,
             ["sites_count"] = 0,
+            ["self_bytes_excluded"] = 0,
+            ["bytes_unattributed"] = 0,
+            ["ticks_without_stack"] = 0,
+            ["tool_overhead_bytes"] = 0,
             ["total_bytes_source"] = "GC.GetTotalAllocatedBytes",
             ["sampler"] = "eventpipe",
             ["note"] = message,
@@ -86,23 +90,31 @@ internal static class AllocProfileState
                 return Unavailable($"{reason} Allocation sampling needs the runtime's diagnostics IPC: start the process without DOTNET_EnableDiagnostics=0 (or COMPlus_EnableDiagnostics=0).");
             }
 
+            // The window opens once the session is established, so the session's own start-up cost is not
+            // counted as the host's allocation.
             var since = DateTimeOffset.UtcNow;
             var allocatedBefore = GC.GetTotalAllocatedBytes(precise: true);
             AllocTraceResult parsed;
+            long allocatedAfter;
+            TimeSpan measured;
             try
             {
                 await Task.Delay(TimeSpan.FromSeconds(window), cancellationToken).ConfigureAwait(false);
             }
             finally
             {
+                // The window closes before the session is stopped: the rundown the runtime emits at stop and the
+                // parse of the trace are this tool's own cost, reported as tool_overhead_bytes, not as the host's.
+                allocatedAfter = GC.GetTotalAllocatedBytes(precise: true);
+                measured = DateTimeOffset.UtcNow - since;
+
                 // Whatever happens to the window (it ends, the call is cancelled or times out, the host is
                 // stopping), the EventPipe session is stopped and disposed here, before anything else.
                 parsed = StopSession(session!, cancellationToken);
             }
 
-            var allocatedAfter = GC.GetTotalAllocatedBytes(precise: true);
-            var measured = DateTimeOffset.UtcNow - since;
-            return BuildAnswer(parsed, window, clampedLimit, since, allocatedAfter - allocatedBefore, measured);
+            var toolOverhead = GC.GetTotalAllocatedBytes(precise: true) - allocatedAfter;
+            return BuildAnswer(parsed, window, clampedLimit, since, allocatedAfter - allocatedBefore, measured, toolOverhead);
         }
         finally
         {
@@ -114,21 +126,29 @@ internal static class AllocProfileState
     private static AllocTraceResult StopSession(EventPipeTraceSession session, CancellationToken cancellationToken)
     {
         // The session is stopped and disposed first, whatever the parse does afterwards.
-        var (bytes, truncated) = EventPipeAllocSampler.Collect(session, cancellationToken);
+        var (bytes, length, truncated) = EventPipeAllocSampler.Collect(session, cancellationToken);
         try
         {
             return StopAndParseOverrideForTests != null
-                ? StopAndParseOverrideForTests(bytes, truncated)
-                : EventPipeAllocSampler.Parse(bytes, truncated);
+                ? StopAndParseOverrideForTests(bytes, length, truncated)
+                : EventPipeAllocSampler.Parse(bytes, length, truncated);
         }
         catch (Exception ex)
         {
             return new AllocTraceResult(0, new List<AllocTick>(), null, 0, false, truncated, $"Allocation ticks could not be read: {ex.Message}");
         }
+        finally
+        {
+            EventPipeAllocSampler.ReturnTrace(bytes);
+        }
     }
 
+    /// <summary>The answer for a parsed result and a given window total (tests of the reporting rules).</summary>
+    internal static object BuildAnswerForTests(AllocTraceResult parsed, long totalBytes, long toolOverheadBytes = 0) =>
+        BuildAnswer(parsed, 5, 20, DateTimeOffset.UtcNow, totalBytes, TimeSpan.FromSeconds(5), toolOverheadBytes);
+
     private static Dictionary<string, object?> BuildAnswer(
-        AllocTraceResult parsed, int window, int limit, DateTimeOffset since, long totalBytes, TimeSpan measured)
+        AllocTraceResult parsed, int window, int limit, DateTimeOffset since, long totalBytes, TimeSpan measured, long toolOverheadBytes)
     {
         if (parsed.Error != null)
         {
@@ -151,6 +171,9 @@ internal static class AllocProfileState
                     ["heap_count"] = 0,
                     ["sites_count"] = 0,
                     ["self_bytes_excluded"] = 0,
+                    ["bytes_unattributed"] = 0,
+                    ["ticks_without_stack"] = 0,
+                    ["tool_overhead_bytes"] = toolOverheadBytes,
                     ["total_bytes_source"] = "GC.GetTotalAllocatedBytes",
                     ["window_measured_seconds"] = Math.Round(measured.TotalSeconds, 2),
                     ["trace_truncated"] = parsed.Truncated,
@@ -160,12 +183,13 @@ internal static class AllocProfileState
         }
 
         // The sampler's own allocations (reading the trace) are not the host's: left out of the sites and counted.
-        var selfTicks = parsed.Ticks.Where(t => t.LeafFrame != null && t.LeafFrame.StartsWith("DebugAgents.", StringComparison.Ordinal)).ToList();
+        static bool IsSelf(string? leaf) => leaf != null && leaf.StartsWith("DebugAgents.", StringComparison.Ordinal);
+        var selfTicks = parsed.Ticks.Where(t => IsSelf(t.LeafFrame)).ToList();
         var selfBytes = selfTicks.Sum(t => (long)t.Bytes);
 
         // Sites: bytes per first (leaf) frame of the allocation's calling stack, most first.
         var sites = parsed.Ticks
-            .Where(t => t.LeafFrame != null && !t.LeafFrame.StartsWith("DebugAgents.", StringComparison.Ordinal))
+            .Where(t => t.LeafFrame != null && !IsSelf(t.LeafFrame))
             .GroupBy(t => t.LeafFrame!)
             .Select(g => new Dictionary<string, object?>
             {
@@ -179,22 +203,39 @@ internal static class AllocProfileState
             .OrderByDescending(s => (long)s["bytes"]!)
             .ToList();
 
-        string? message = null;
+        var notes = new List<string>();
         object? sitesValue;
         if (parsed.TickCount > 0 && !parsed.HadStacks)
         {
             sitesValue = null;
-            message = $"The runtime reported {parsed.TickCount} allocation tick(s) but no calling stacks (the rundown did not resolve method symbols), so no site can be attributed; total_bytes is exact.";
+            notes.Add($"The runtime reported {parsed.TickCount} allocation tick(s) but no calling stacks, so no site can be attributed; total_bytes is exact.");
         }
         else
         {
             sitesValue = sites.Take(limit).ToList();
             if (sites.Count == 0)
             {
-                message = parsed.TickCount == 0
+                notes.Add(parsed.TickCount == 0
                     ? "No allocation tick in the window: the runtime emits one per about 100 KB allocated, so less than that was allocated; total_bytes is exact."
-                    : $"All {parsed.TickCount} allocation tick(s) of the window came from the debug agent's own trace reading; the host allocated less than one tick interval (about {parsed.TickBytes} bytes) in the window; total_bytes is exact.";
+                    : $"All {parsed.TickCount} allocation tick(s) of the window came from the debug agent's own trace reading; the host allocated less than one tick interval (about {parsed.TickBytes} bytes) in the window; total_bytes is exact.");
             }
+        }
+
+        // Ticks the runtime sent without a usable stack: their bytes are in total_bytes but belong to no site.
+        if (parsed.TicksWithoutStack > 0 && parsed.HadStacks)
+        {
+            notes.Add($"{parsed.TicksWithoutStack} of {parsed.TickCount} allocation ticks came without a calling stack (the runtime did not walk it), so about {parsed.BytesUnattributed} bytes are not attributed to any site; total_bytes is exact.");
+        }
+
+        // The tool's own share, said at the top level when it dominates the figure.
+        if (totalBytes > 0 && selfBytes > totalBytes / 2)
+        {
+            notes.Add($"About {selfBytes} of the {totalBytes} bytes in total_bytes were allocated by this tool's own sampling mechanism (reading the trace), not by the host.");
+        }
+
+        if (parsed.Truncated)
+        {
+            notes.Add("The trace buffer reached its cap; some ticks of the window were not read.");
         }
 
         var truncated = sites.Count > limit;
@@ -208,7 +249,7 @@ internal static class AllocProfileState
             ["sampled"] = true,
             ["sites"] = sitesValue,
             ["truncated"] = truncated,
-            ["message"] = message,
+            ["message"] = notes.Count == 0 ? null : string.Join(" ", notes),
             ["error"] = null,
             ["tick_bytes"] = parsed.TickBytes,
             ["dotnet"] = new Dictionary<string, object?>
@@ -218,6 +259,11 @@ internal static class AllocProfileState
                 ["heap_count"] = parsed.HeapCount,
                 ["sites_count"] = sites.Count,
                 ["self_bytes_excluded"] = selfBytes,
+                ["bytes_attributed"] = sites.Sum(s => (long)s["bytes"]!),
+                ["bytes_unattributed"] = parsed.BytesUnattributed,
+                ["ticks_without_stack"] = parsed.TicksWithoutStack,
+                ["stacks_missing"] = parsed.TicksWithoutStack > 0,
+                ["tool_overhead_bytes"] = toolOverheadBytes,
                 ["total_bytes_source"] = "GC.GetTotalAllocatedBytes",
                 ["window_measured_seconds"] = Math.Round(measured.TotalSeconds, 2),
                 ["trace_truncated"] = parsed.Truncated,

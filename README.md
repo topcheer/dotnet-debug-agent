@@ -434,7 +434,9 @@ Profile CPU usage and identify hot paths in managed code.
 | `start_cpu_profile` | Start process-wide CPU sampling across all managed threads via EventPipe (returns immediately, auto-stops after 1–120s) |
 | `stop_cpu_profile` | Stop the running CPU profile (or read the last finished one) and return top functions |
 | `get_top_functions` | Get top functions from the last CPU profile (sort by `total`, `self`, `samples`, or `calls`; limit 1–200) |
-| `get_alloc_profile` | Allocation sites of a window (1–30 s, default 5): bytes per calling site from the runtime's allocation ticks (~100 KB each), total bytes exact; one sampler at a time with `start_cpu_profile` |
+| `get_alloc_profile` | Allocation sites of a window (1–30 s, default 5): bytes per calling site from the runtime's allocation ticks (~100 KB each), total bytes exact inside the window; one sampler at a time with `start_cpu_profile` |
+
+How `get_alloc_profile` counts: `total_bytes` is the process's exact allocation (`GC.GetTotalAllocatedBytes`) between the moment the sampling session is established and the moment the window closes. The runtime's rundown at session stop and the parsing of the trace are this tool's own cost: they are not part of `total_bytes` and are reported as `dotnet.tool_overhead_bytes` (tens of MB on the first call, a few MB after). Ticks whose allocation falls inside `DebugAgents.*` code are the sampler's own trace reading and are counted in `dotnet.self_bytes_excluded`; when they exceed half of `total_bytes`, `message` says so at the top level. The runtime does not always attach a calling stack to an allocation tick (on some runtimes a thread's ticks come without stacks after a while): those ticks are counted in `dotnet.ticks_without_stack` and `dotnet.bytes_unattributed`, their bytes stay in `total_bytes` but belong to no site, and `message` says how many — so **long windows can under-attribute sites**, never the total. `truncated` keeps its contract meaning (more sites than `limit`).
 
 ### Memory Leak Detector (MemoryLeakInspector)
 
@@ -649,6 +651,7 @@ The `demo/` directory contains a complete Order Management API that exercises ev
 - **Health Checks** — Custom `DatabaseHealthCheck` + self-check
 - **IMemoryCache** — Order caching with TTL and invalidation
 - **BackgroundService** — `OrderCleanupService` for stale order cleanup
+- **Allocation load** — `AllocationLoadService` (demo only, not part of the DebugAgent library) allocates about 1 MB/s in one method so `get_alloc_profile` has a real site to attribute
 - **FluentValidation** — Input validation for order creation
 - **HttpClient Factory** — Named client for external API calls
 - **Logging** — Structured logging across multiple categories
