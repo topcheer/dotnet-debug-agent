@@ -104,7 +104,7 @@ environment variables still override the file values.
 
 ## Inspectors & Tools (88 tools across 29 inspectors)
 
-**77 read-only tools** are offered to the model; the 3 mutating ones (`trigger_gc`, `set_log_level`,
+**85 read-only tools** are offered to the model; the 3 mutating ones (`trigger_gc`, `set_log_level`,
 `clear_cache`) are hidden and refused until `DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true`.
 
 ### DI Container (ServiceCollectionInspector)
@@ -430,9 +430,9 @@ Profile CPU usage and identify hot paths in managed code.
 
 | Tool | Description |
 |------|-------------|
-| `start_cpu_profile` | Start a CPU profiling session (EventPipe/dotnet-trace) |
-| `stop_cpu_profile` | Stop CPU profiling and return collected profile data |
-| `get_top_functions` | Get top CPU-consuming methods from the current profile |
+| `start_cpu_profile` | Start process-wide CPU sampling across all managed threads via EventPipe (returns immediately, auto-stops after 1–120s) |
+| `stop_cpu_profile` | Stop the running CPU profile (or read the last finished one) and return top functions |
+| `get_top_functions` | Get top functions from the last CPU profile (sort by `total`, `self`, `samples`, or `calls`; limit 1–200) |
 
 ### Memory Leak Detector (MemoryLeakInspector)
 
@@ -542,7 +542,7 @@ Every setting can also be set with an environment variable, which always overrid
 
 - **Registry backstop**: Every tool call runs with a linked `CancellationToken` and a default **30s** deadline (`DEBUG_AGENT_TOOL_TIMEOUT_SECONDS` / `DebugAgent:ToolTimeoutSeconds`). Tools may declare a per-tool limit (e.g., `take_heap_snapshot` = **120s**). In-flight executions are bounded (max **32** concurrent slots) so uncancellable or hung tools cannot exhaust threads or accumulate unbounded tasks.
 - **In-tool I/O limits**: `test_endpoint` uses a **5s** connect timeout and **10s** read/total timeout; `batch_test_endpoints` caps at **20** tests and a **25s** total budget; `get_health_status`, `get_db_migrations`, and `get_redis_info` enforce a **10s** timeout; `get_dns_info` and `Microsoft.FeatureManagement` calls enforce a **5s** timeout; `get_handle_limit` (`ulimit`) and `get_tcp_connection_states` (`netstat`) enforce a **2s** subprocess timeout and kill the process tree on expiry. `get_registered_health_checks` inspects `HealthCheckServiceOptions` registrations only and never executes checks.
-- **Clamped parameters & cooldowns**: `start_cpu_profile` clamps `duration_seconds` to **1–120s**; `get_top_functions` clamps `limit` to **1–100**; `get_tcp_connection_states` clamps `limit` to **1–100**; `get_recent_logs`, `search_logs`, and `get_active_requests` clamp `limit` to **1–200**; `get_leak_candidates` clamps `min_snapshots` to **2–20**; `trigger_gc` enforces a **10s** cooldown between calls.
+- **Clamped parameters & cooldowns**: `start_cpu_profile` clamps `duration_seconds` to **1–120s**; `get_top_functions` clamps `limit` to **1–200**; `get_tcp_connection_states` clamps `limit` to **1–100**; `get_recent_logs`, `search_logs`, and `get_active_requests` clamp `limit` to **1–200**; `get_leak_candidates` clamps `min_snapshots` to **2–20**; `trigger_gc` enforces a **10s** cooldown between calls.
 - **Concurrency**: When the model returns multiple tool calls in one turn, contiguous read-only calls run concurrently (max **4** at once) with results returned in original call order; mutating calls run strictly serially.
 
 ### Tool result budget
