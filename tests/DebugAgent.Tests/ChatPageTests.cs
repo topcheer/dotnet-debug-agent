@@ -101,4 +101,39 @@ public class ChatPageTests
         Assert.Matches(@"overflow-x:\s*auto", ChatPage.Html);
         Assert.Matches(@"-webkit-overflow-scrolling:\s*touch", ChatPage.Html);
     }
+
+    [Fact]
+    public void C2_1_HighlightFunctionIsBuiltIn()
+    {
+        Assert.Contains("function highlight(", ChatPage.Html);
+    }
+
+    [Fact]
+    public void C2_2_C2_6_HighlightDefinesAllSevenTokenClassesInScriptAndCss()
+    {
+        string[] tokenClasses = ["tok-k", "tok-s", "tok-n", "tok-c", "tok-t", "tok-l", "tok-f"];
+        foreach (var cls in tokenClasses)
+        {
+            var pattern = $@"class=""{cls}""|'{cls}'|""{cls}""|{cls}\s*\{{";
+            Assert.True(Regex.Matches(ChatPage.Html, pattern).Count >= 2, $"Expected {cls} in both CSS and script");
+        }
+        Assert.Equal(7, Regex.Matches(ChatPage.Html, @"\.tok-[a-z]\s*\{").Count);
+    }
+
+    [Fact]
+    public void C2_3_HighlightSkipsLargeBlocksOver20000CharsAndRunsOnFinalize()
+    {
+        Assert.Contains("20000", ChatPage.Html);
+        Assert.Contains("renderMarkdown(currentAgentContent._rawText, true)", ChatPage.Html);
+    }
+
+    [Fact]
+    public void C3_5_ToolBadgesSingleLineEllipsisAndTwoRowCollapse()
+    {
+        Assert.Contains(".tool-badge .tool-name", ChatPage.Html);
+        Assert.Contains("text-overflow: ellipsis", ChatPage.Html);
+        Assert.Contains("tool-badge-hidden", ChatPage.Html);
+        Assert.Contains("tool-badge-more", ChatPage.Html);
+        Assert.Contains("function updateToolBadgesCollapse(", ChatPage.Html);
+    }
 }

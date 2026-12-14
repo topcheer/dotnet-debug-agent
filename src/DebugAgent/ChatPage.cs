@@ -79,7 +79,7 @@ internal static class ChatPage
   .message.user .message-avatar { background: var(--accent); color: #fff; }
   .message.agent .message-avatar { background: #6e40c9; color: #fff; }
   .message-content {
-    flex: 1; line-height: 1.65; font-size: 14px;
+    flex: 1; min-width: 0; line-height: 1.65; font-size: 14px;
     overflow-wrap: break-word; word-break: break-word;
   }
   .message.agent .message-content {
@@ -97,7 +97,17 @@ internal static class ChatPage
     font-size: 12px; font-family: 'SF Mono', Monaco, monospace;
     border: 1px solid var(--border); background: var(--surface);
     color: var(--text-muted); line-height: 1.4;
+    max-width: 100%;
     animation: fadeIn 0.2s ease;
+  }
+  .tool-badge .tool-name {
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    max-width: 180px;
+  }
+  .tool-badge.tool-badge-hidden { display: none; }
+  .tool-badge.tool-badge-more {
+    cursor: pointer; border-style: dashed; color: var(--accent);
+    border-color: var(--accent);
   }
   .tool-badge.pending { border-color: var(--orange); color: var(--orange); }
   .tool-badge.success { border-color: rgba(63,185,80,0.4); color: var(--green); }
@@ -154,6 +164,13 @@ internal static class ChatPage
     font-size: 13px; line-height: 1.5; overflow-x: auto;
     white-space: pre; -webkit-overflow-scrolling: touch;
   }
+  .md pre code .tok-k { color: #ff7b72; }
+  .md pre code .tok-s { color: #a5d6ff; }
+  .md pre code .tok-n { color: #79c0ff; }
+  .md pre code .tok-c { color: #8b949e; font-style: italic; }
+  .md pre code .tok-t { color: #8b949e; }
+  .md pre code .tok-l { color: #f85149; font-weight: 600; }
+  .md pre code .tok-f { color: #d2a8ff; }
   .md blockquote {
     margin: 8px 0; padding: 6px 14px; border-left: 3px solid var(--accent);
     background: rgba(88,166,255,0.06); color: var(--text-muted);
@@ -211,7 +228,8 @@ internal static class ChatPage
   .send-btn:hover:not(:disabled) { background: var(--accent-hover); }
   .send-btn:disabled { opacity: 0.5; cursor: not-allowed; }
   .send-btn[data-state="generating"] { background: var(--red); }
-  .send-btn[data-state="generating"]:hover:not(:disabled) { background: #ff6a63; }
+  .send-btn[data-state="generating"]:hover:not(:disabled) { background: #da3633; }
+  .send-btn[data-state="stopping"] { background: var(--red); opacity: 0.6; cursor: not-allowed; }
 
   ::-webkit-scrollbar { width: 6px; height: 6px; }
   ::-webkit-scrollbar-track { background: var(--bg); }
@@ -237,12 +255,14 @@ internal static class ChatPage
     }
     .chat-container { padding: 12px; }
     .message-avatar { display: none; }
+    .message.agent .message-content { padding: 12px 14px; }
+    .tool-badge .tool-name { max-width: 140px; }
     .input-area {
       padding: 10px 12px;
       padding-bottom: calc(10px + env(safe-area-inset-bottom));
     }
-    #input, .input-field { font-size: 16px; }
-    .send-btn { min-width: 44px; min-height: 44px; }
+    #input { font-size: 16px; }
+    #send { min-width: 44px; min-height: 44px; }
   }
 </style>
 </head>
@@ -293,12 +313,15 @@ const sendBtn = document.getElementById('send');
 const clearLink = document.getElementById('clear-link');
 
 let isStreaming = false;
-let currentController = null;
+let activeController = null;
 let currentAgentContent = null;
 let renderTimer = null;
 let toolBadgesContainer = null;
 
+// Send button states: idle ("Send"), generating ("Stop", aria-label="Stop generating"),
+// stopping ("Stopping…", disabled).
 function setSendState(state) {
+  sendBtn.dataset.state = state;
   sendBtn.setAttribute('data-state', state);
   if (state === 'generating') {
     sendBtn.disabled = false;
@@ -316,9 +339,10 @@ function setSendState(state) {
 }
 
 function stopGeneration() {
-  if (!isStreaming || !currentController || sendBtn.getAttribute('data-state') === 'stopping') return;
+  if (!isStreaming || !activeController) return;
+  if (sendBtn.dataset.state === 'stopping') return;
   setSendState('stopping');
-  currentController.abort();
+  activeController.abort();
 }
 
 input.addEventListener('input', () => {
@@ -327,20 +351,21 @@ input.addEventListener('input', () => {
 });
 input.addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendMessage(); }
-});
-sendBtn.addEventListener('click', () => {
-  if (isStreaming) stopGeneration();
-  else sendMessage();
+  else if (e.key === 'Escape' && isStreaming) { e.preventDefault(); stopGeneration(); }
 });
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape' && isStreaming) {
-    e.preventDefault();
-    stopGeneration();
-  }
+  if (e.key === 'Escape' && isStreaming) { e.preventDefault(); stopGeneration(); }
+});
+sendBtn.addEventListener('click', () => {
+  if (isStreaming) { stopGeneration(); }
+  else { sendMessage(); }
 });
 if (window.visualViewport) {
   window.visualViewport.addEventListener('resize', autoScroll);
 }
+window.addEventListener('resize', () => {
+  if (toolBadgesContainer) updateToolBadgesCollapse(toolBadgesContainer);
+});
 clearLink.addEventListener('click', (e) => {
   e.preventDefault();
   if (confirm('Clear conversation history?')) {
@@ -364,10 +389,11 @@ function escapeHtml(text) {
   return div.innerHTML;
 }
 
-function renderMarkdown(text) {
+function renderMarkdown(text, doHighlight) {
   if (!text) return '';
   const codeBlocks = [];
-  let processed = text.replace(/```(\w*)\n([\s\S]*?)```/g, (m, lang, code) => {
+  var reCodeBlock = /```(\w*)\n([\s\S]*?)```/g;
+  let processed = text.replace(reCodeBlock, (m, lang, code) => {
     const idx = codeBlocks.length;
     codeBlocks.push({ lang: lang || '', code: code.replace(/\n$/, '') });
     return '\x00CODEBLOCK' + idx + '\x00';
@@ -407,7 +433,7 @@ function renderMarkdown(text) {
   let html = result.join('\n');
   html = html.replace(/\x00CODEBLOCK(\d+)\x00/g, (m, idx) => {
     const block = codeBlocks[parseInt(idx)];
-    return wrapCodeBlock(block.lang, block.code);
+    return wrapCodeBlock(block.lang, block.code, doHighlight);
   });
   return html;
 }
@@ -428,11 +454,72 @@ function renderTable(rows) {
   return html;
 }
 
-function wrapCodeBlock(lang, code) {
+function highlight(code, lang) {
+  if (!code) return '';
+  const esc = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  if (code.length > 20000) return esc(code);
+  const span = (cls, s) => '<span class="' + cls + '">' + esc(s) + '</span>';
+  const tokenize = (src, re, classify) => {
+    let out = '';
+    let last = 0;
+    re.lastIndex = 0;
+    let m;
+    while ((m = re.exec(src)) !== null) {
+      if (m.index > last) out += esc(src.slice(last, m.index));
+      const cls = classify(m);
+      out += cls ? span(cls, m[0]) : esc(m[0]);
+      last = m.index + m[0].length;
+      if (m[0].length === 0) re.lastIndex++;
+    }
+    if (last < src.length) out += esc(src.slice(last));
+    return out;
+  };
+  const l = (lang || '').toLowerCase();
+  if (l === 'json') {
+    const re = /("(?:\\.|[^"\\])*")(?=\s*:)|("(?:\\.|[^"\\])*")|\b(true|false|null)\b|((?<!\w)-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?(?!\w))/g;
+    return tokenize(code, re, (m) => {
+      if (m[1] !== undefined) return 'tok-k';
+      if (m[2] !== undefined) return 'tok-s';
+      if (m[3] !== undefined) return 'tok-k';
+      if (m[4] !== undefined) return 'tok-n';
+      return null;
+    });
+  }
+  if (l === 'sql') {
+    const re = /(--[^\n]*|\/\*[\s\S]*?\*\/)|('(?:''|[^'])*')|\b(SELECT|FROM|WHERE|JOIN|INNER|LEFT|RIGHT|OUTER|FULL|CROSS|ON|AS|AND|OR|NOT|IN|IS|NULL|LIKE|ILIKE|BETWEEN|EXISTS|CASE|WHEN|THEN|ELSE|END|GROUP|BY|ORDER|ASC|DESC|HAVING|LIMIT|OFFSET|INSERT|INTO|VALUES|UPDATE|SET|DELETE|CREATE|ALTER|DROP|TABLE|INDEX|VIEW|DISTINCT|UNION|ALL|WITH|RETURNING|EXPLAIN|ANALYZE|BEGIN|COMMIT|ROLLBACK|COUNT|SUM|AVG|MIN|MAX|TRUE|FALSE)\b|\b(\d+(?:\.\d+)?)\b/gi;
+    return tokenize(code, re, (m) => {
+      if (m[1] !== undefined) return 'tok-c';
+      if (m[2] !== undefined) return 'tok-s';
+      if (m[3] !== undefined) return 'tok-k';
+      if (m[4] !== undefined) return 'tok-n';
+      return null;
+    });
+  }
+  if (l === 'bash' || l === 'sh') {
+    const re = /((?:^|(?<=[\s;|&(]))#[^\n]*)|("(?:\\.|[^"\\])*"|'[^']*')|\b(if|then|else|elif|fi|for|in|do|done|while|until|case|esac|function|return|local|export|unset|readonly|exit|break|continue|shift|set|trap|eval|exec|source|true|false)\b|((?<!\w)\d+(?:\.\d+)?(?!\w))/gm;
+    return tokenize(code, re, (m) => {
+      if (m[1] !== undefined) return 'tok-c';
+      if (m[2] !== undefined) return 'tok-s';
+      if (m[3] !== undefined) return 'tok-k';
+      if (m[4] !== undefined) return 'tok-n';
+      return null;
+    });
+  }
+  const re = /(\b\d{4}[-/]\d{2}[-/]\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?|\b\d{2}:\d{2}:\d{2}(?:[.,]\d+)?\b)|(\bat\s+[\w.$<>\/]+\([^()\n]*:\d+(?::\d+)?\))|\b(ERROR|WARN)\b/g;
+  return tokenize(code, re, (m) => {
+    if (m[1] !== undefined) return 'tok-t';
+    if (m[2] !== undefined) return 'tok-f';
+    if (m[3] !== undefined) return 'tok-l';
+    return null;
+  });
+}
+
+function wrapCodeBlock(lang, code, doHighlight) {
   const langLabel = lang ? lang.toUpperCase() : 'CODE';
+  const body = (doHighlight && code.length <= 20000) ? highlight(code, lang) : escapeHtml(code);
   return '<pre><div class="code-header"><span>' + escapeHtml(langLabel) + '</span>'
     + '<button class="copy-btn" onclick="copyCode(this)">Copy</button></div>'
-    + '<code>' + escapeHtml(code) + '</code></pre>';
+    + '<code data-lang="' + escapeHtml(lang || '') + '">' + body + '</code></pre>';
 }
 
 function renderInline(text) {
@@ -468,7 +555,7 @@ function addUserMessage(text) {
 function addAgentMessage(text) {
   const div = document.createElement('div');
   div.className = 'message agent';
-  div.innerHTML = '<div class="message-avatar">AI</div><div class="message-content md">' + renderMarkdown(text) + '</div>';
+  div.innerHTML = '<div class="message-avatar">AI</div><div class="message-content md">' + renderMarkdown(text, true) + '</div>';
   chatMessages.appendChild(div);
   autoScroll();
   return div.querySelector('.message-content');
@@ -500,10 +587,13 @@ function appendContentChunk(chunk) {
 
 function finalizeAgentContent() {
   if (renderTimer) { clearTimeout(renderTimer); renderTimer = null; }
-  if (currentAgentContent && currentAgentContent._rawText) {
-    currentAgentContent.innerHTML = renderMarkdown(currentAgentContent._rawText);
-    autoScroll();
+  if (!currentAgentContent) return;
+  if (currentAgentContent._rawText) {
+    currentAgentContent.innerHTML = renderMarkdown(currentAgentContent._rawText, true);
+  } else if (currentAgentContent.querySelector && currentAgentContent.querySelector('.typing')) {
+    currentAgentContent.innerHTML = '';
   }
+  autoScroll();
 }
 
 function ensureToolBadgesContainer() {
@@ -515,13 +605,63 @@ function ensureToolBadgesContainer() {
   return toolBadgesContainer;
 }
 
+function updateToolBadgesCollapse(container) {
+  if (!container || (container.dataset && container.dataset.expanded === 'true')) return;
+  const existingMore = container.querySelector ? container.querySelector('.tool-badge-more') : null;
+  if (existingMore && existingMore.parentNode) existingMore.parentNode.removeChild(existingMore);
+  const badges = Array.from(container.childNodes || []).filter(el => el.nodeType === 1 && el.classList && el.classList.contains('tool-badge'));
+  for (const b of badges) b.classList.remove('tool-badge-hidden');
+  if (badges.length < 3 || typeof badges[0].offsetTop !== 'number') return;
+
+  const rowTops = [];
+  let firstOverflow = -1;
+  for (let i = 0; i < badges.length; i++) {
+    const top = badges[i].offsetTop;
+    if (rowTops.length === 0 || Math.abs(top - rowTops[rowTops.length - 1]) > 4) {
+      rowTops.push(top);
+    }
+    if (rowTops.length > 2) {
+      firstOverflow = i;
+      break;
+    }
+  }
+  if (firstOverflow < 0) return;
+
+  for (let i = firstOverflow; i < badges.length; i++) {
+    badges[i].classList.add('tool-badge-hidden');
+  }
+  let hiddenCount = badges.length - firstOverflow;
+  const more = document.createElement('button');
+  more.type = 'button';
+  more.className = 'tool-badge tool-badge-more';
+  more.textContent = '+' + hiddenCount;
+  more.setAttribute('aria-label', 'Show ' + hiddenCount + ' more tools');
+  more.addEventListener('click', () => {
+    container.dataset.expanded = 'true';
+    for (const b of badges) b.classList.remove('tool-badge-hidden');
+    if (more.parentNode) more.parentNode.removeChild(more);
+  });
+  container.appendChild(more);
+
+  const row2Top = rowTops[1];
+  while (firstOverflow > 1 && typeof more.offsetTop === 'number' && Math.abs(more.offsetTop - row2Top) > 4) {
+    firstOverflow--;
+    badges[firstOverflow].classList.add('tool-badge-hidden');
+    hiddenCount = badges.length - firstOverflow;
+    more.textContent = '+' + hiddenCount;
+    more.setAttribute('aria-label', 'Show ' + hiddenCount + ' more tools');
+  }
+}
+
 function addToolBadge(toolName) {
   const container = ensureToolBadgesContainer();
   const badge = document.createElement('span');
   badge.className = 'tool-badge pending';
   badge.dataset.tool = toolName;
-  badge.innerHTML = '<span class="dot-icon"></span>' + escapeHtml(toolName);
+  badge.title = toolName;
+  badge.innerHTML = '<span class="dot-icon"></span><span class="tool-name">' + escapeHtml(toolName) + '</span>';
   container.appendChild(badge);
+  updateToolBadgesCollapse(container);
   autoScroll();
   return badge;
 }
@@ -546,7 +686,7 @@ function addError(message) {
 function addSystemNotice(message) {
   const div = document.createElement('div');
   div.className = 'system-notice';
-  div.innerHTML = message;
+  div.textContent = message;
   chatMessages.appendChild(div);
   autoScroll();
 }
@@ -556,7 +696,7 @@ async function sendMessage() {
   if (!text || isStreaming) return;
 
   const controller = new AbortController();
-  currentController = controller;
+  activeController = controller;
   isStreaming = true;
   setSendState('generating');
   input.value = '';
@@ -594,6 +734,9 @@ async function sendMessage() {
 
       for (const line of lines) {
         const trimmed = line.replace(/\r$/, '');
+        if (trimmed.startsWith(':')) {
+          continue;
+        }
         if (trimmed.startsWith('event:')) {
           currentEvent = trimmed.substring(6).trim();
         } else if (trimmed.startsWith('data:')) {
@@ -643,7 +786,7 @@ async function sendMessage() {
       finalizeAgentContent();
     }
   } finally {
-    currentController = null;
+    if (activeController === controller) activeController = null;
     isStreaming = false;
     setSendState('idle');
     input.focus();
