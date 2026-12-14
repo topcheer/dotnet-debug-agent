@@ -112,4 +112,150 @@ public static class BackgroundServiceInspector
         }
         return false;
     }
+
+    // ── get_job_history (M8 contract) ──────────────────────────────────────────────
+    //
+    // IHostedService keeps no execution record, so the host names its jobs and records each run.
+
+    private sealed record JobRun(DateTimeOffset StartedAt, DateTimeOffset RecordedAt, double DurationMs, bool Success, string? Error);
+
+    private sealed class Job
+    {
+        // Totals count every recorded run; the history keeps only the newest MaxRunsPerJob of them.
+        public int TotalRuns;
+        public int Successful;
+        public int Failed;
+        public double TotalDurationMs;
+        public readonly List<JobRun> Runs = new();
+    }
+
+    private const int MaxRunsPerJob = 500;   // the contract's largest limit
+    private static readonly Dictionary<string, Job> Jobs = new(StringComparer.Ordinal);
+    private static readonly object JobsGate = new();
+
+    /// <summary>
+    /// Names a scheduled or background job for <c>get_job_history</c>, so that it is reported before its first
+    /// run is recorded with <see cref="RecordJobExecution"/>.
+    /// </summary>
+    public static void RegisterJob(string jobName)
+    {
+        if (string.IsNullOrWhiteSpace(jobName)) return;
+        lock (JobsGate) Jobs.TryAdd(jobName, new Job());
+    }
+
+    /// <summary>Removes a job together with its recorded runs.</summary>
+    public static void UnregisterJob(string jobName)
+    {
+        lock (JobsGate) Jobs.Remove(jobName);
+    }
+
+    /// <summary>
+    /// Records one run of a job for <c>get_job_history</c>: how long it took, whether it succeeded, the error
+    /// when it failed and when it started (default: now, minus the duration). The newest 500 runs are kept.
+    /// </summary>
+    public static void RecordJobExecution(string jobName, TimeSpan duration, bool success, string? error = null, DateTimeOffset? startedAt = null)
+    {
+        if (string.IsNullOrWhiteSpace(jobName)) return;
+        var endedAt = DateTimeOffset.UtcNow;
+        var run = new JobRun(startedAt ?? endedAt - duration, endedAt, Math.Round(Math.Max(0, duration.TotalMilliseconds), 2), success,
+            error is null ? null : SecretMasker.RedactString(error));
+        lock (JobsGate)
+        {
+            if (!Jobs.TryGetValue(jobName, out var job)) Jobs[jobName] = job = new Job();
+            job.TotalRuns++;
+            if (success) job.Successful++; else job.Failed++;
+            job.TotalDurationMs += run.DurationMs;
+            job.Runs.Add(run);
+            if (job.Runs.Count > MaxRunsPerJob) job.Runs.RemoveRange(0, job.Runs.Count - MaxRunsPerJob);
+        }
+    }
+
+    internal static void ResetForTests()
+    {
+        lock (JobsGate) Jobs.Clear();
+    }
+
+    private static string Rfc3339(DateTimeOffset value) => value.ToString("yyyy-MM-dd'T'HH:mm:ss.fffzzz");
+
+    [DebugTool("get_job_history", "Recent runs of the jobs the host registered with BackgroundServiceInspector.RegisterJob and recorded with RecordJobExecution: start, duration, success, error (IHostedService keeps no execution record of its own)")]
+    public static object GetJobHistory(
+        [ToolParam("Only this job; omitted: every job", Required = false)] string? job_name = null,
+        [ToolParam("History entries per job, 1 to 500 (default 50)", Required = false)] int limit = 50)
+    {
+        var clamped = limit > 0 ? Math.Clamp(limit, 1, 500) : 50;
+
+        List<(string Name, Job Job)> jobs;
+        lock (JobsGate)
+        {
+            jobs = Jobs
+                .Where(j => string.IsNullOrEmpty(job_name) || j.Key == job_name)
+                .OrderBy(j => j.Key, StringComparer.Ordinal)
+                .Select(j => (j.Key, j.Value))
+                .ToList();
+        }
+
+        var unknownName = !string.IsNullOrEmpty(job_name) && jobs.Count == 0 && Jobs.Count > 0;
+
+        var entries = jobs.Select(j =>
+        {
+            var ordered = j.Job.Runs.OrderByDescending(r => r.RecordedAt).ToList();
+            var last = ordered.FirstOrDefault();
+            return new Dictionary<string, object?>
+            {
+                ["job_name"] = j.Name,
+                ["total_runs"] = j.Job.TotalRuns,
+                ["successful"] = j.Job.Successful,
+                ["failed"] = j.Job.Failed,
+                ["avg_duration_ms"] = j.Job.TotalRuns > 0 ? Math.Round(j.Job.TotalDurationMs / j.Job.TotalRuns, 2) : null,
+                ["last_run"] = last is null ? null : Rfc3339(last.StartedAt),
+                ["last_status"] = last is null ? null : last.Success ? "success" : "failed",
+                ["last_error"] = last?.Error,
+                ["history"] = ordered.Take(clamped).Select(r => new
+                {
+                    started_at = Rfc3339(r.StartedAt),
+                    duration_ms = r.DurationMs,
+                    status = r.Success ? "success" : "failed",
+                    error = r.Error,
+                }).ToList(),
+                ["service_type"] = HostedServiceTypeOf(j.Name),
+                ["state"] = HostedServiceState(),
+            };
+        }).ToList();
+
+        return new Dictionary<string, object?>
+        {
+            ["job_count"] = entries.Count,
+            ["jobs"] = entries,
+            ["available"] = unknownName ? Jobs.Keys.OrderBy(k => k, StringComparer.Ordinal).ToList() : null,
+            ["error"] = unknownName ? $"No job named '{job_name}'" : null,
+            ["message"] = Jobs.Count == 0
+                ? "No job recorded: name your jobs with BackgroundServiceInspector.RegisterJob(name) and record each run with RecordJobExecution(name, duration, success, error)."
+                : null,
+            ["dotnet"] = new Dictionary<string, object?>
+            {
+                ["service_type"] = jobs.Count == 1 ? HostedServiceTypeOf(jobs[0].Name) : null,
+                ["state"] = HostedServiceState(),
+            },
+        };
+    }
+
+    // The registered IHostedService whose type is named like the job, or null.
+    private static string? HostedServiceTypeOf(string jobName)
+    {
+        var match = ServiceDescriptorCache.Descriptors
+            .Where(d => typeof(IHostedService).IsAssignableFrom(d.ServiceType))
+            .Select(d => d.ImplementationType ?? d.ServiceType)
+            .FirstOrDefault(t => t != null && (t.Name == jobName || t.FullName == jobName));
+        return match?.FullName;
+    }
+
+    // Started once the host application has started, Stopped once it is stopping or stopped; null without a host.
+    private static string? HostedServiceState()
+    {
+        var lifetime = AgentContext.Services?.GetService<Microsoft.Extensions.Hosting.IHostApplicationLifetime>();
+        if (lifetime == null) return null;
+        if (lifetime.ApplicationStopping.IsCancellationRequested || lifetime.ApplicationStopped.IsCancellationRequested) return "Stopped";
+        if (lifetime.ApplicationStarted.IsCancellationRequested) return "Started";
+        return null;
+    }
 }
