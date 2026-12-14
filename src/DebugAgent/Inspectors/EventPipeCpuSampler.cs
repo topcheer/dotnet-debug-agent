@@ -13,7 +13,8 @@ internal sealed record NetTraceSampleResult(
     int ExternalSamples,
     int SampledThreads,
     List<FunctionProfile> Functions,
-    string? DiagnosticNote);
+    string? DiagnosticNote,
+    string? Error = null);
 
 /// <summary>
 /// Self-attached EventPipe CPU sampler speaking the .NET Diagnostics IPC protocol
@@ -54,6 +55,12 @@ internal sealed class EventPipeCpuSampler : IDisposable
     {
         sampler = null;
         unavailableReason = null;
+
+        if (IsDiagnosticsDisabledByEnv())
+        {
+            unavailableReason = "DOTNET_EnableDiagnostics is disabled (0); EventPipe diagnostic IPC is unavailable.";
+            return false;
+        }
 
         if (!TryLocateSelfIpcEndpoint(out var endpoint, out var isNamedPipe))
         {
@@ -103,24 +110,28 @@ internal sealed class EventPipeCpuSampler : IDisposable
         }
     }
 
-    public NetTraceSampleResult StopAndParse(TimeSpan elapsed)
+    public NetTraceSampleResult StopAndParse(TimeSpan elapsed, CancellationToken cancellationToken = default)
     {
         if (Interlocked.Exchange(ref _stopped, 1) != 0)
             return new NetTraceSampleResult(0, 0, 0, 0, new List<FunctionProfile>(), null);
 
         try
         {
-            SendStopTracing();
-        }
-        catch
-        {
-            // If StopTracing failed, cancel the reader so we do not hang.
-            _readerCts.Cancel();
-        }
+            try
+            {
+                SendStopTracing();
+            }
+            catch
+            {
+                // If StopTracing failed, cancel the reader so we do not hang.
+                _readerCts.Cancel();
+            }
 
-        try
-        {
             // Rundown flushes method symbols and closes the trace stream cleanly.
+            // Observe caller cancellation/timeout while still guaranteeing Dispose() in finally.
+            using var reg = cancellationToken.CanBeCanceled
+                ? cancellationToken.Register(() => _readerCts.Cancel())
+                : default;
             if (!_readerTask.Wait(TimeSpan.FromSeconds(5)))
             {
                 _readerCts.Cancel();
@@ -141,12 +152,15 @@ internal sealed class EventPipeCpuSampler : IDisposable
         lock (_buffer)
         {
             bytes = _buffer.ToArray();
+            _buffer.SetLength(0);
+            _buffer.Capacity = 0;
         }
 
         if (bytes.Length == 0)
         {
             return new NetTraceSampleResult(0, 0, 0, 0, new List<FunctionProfile>(),
-                "EventPipe stream produced no trace bytes.");
+                "EventPipe stream produced no trace bytes.",
+                Error: "EventPipe stream produced no trace bytes.");
         }
 
         try
@@ -155,8 +169,8 @@ internal sealed class EventPipeCpuSampler : IDisposable
         }
         catch (Exception ex)
         {
-            return new NetTraceSampleResult(0, 0, 0, 0, new List<FunctionProfile>(),
-                $"NetTrace parse failed: {ex.Message}");
+            var err = $"NetTrace parse failed: {ex.Message}";
+            return new NetTraceSampleResult(0, 0, 0, 0, new List<FunctionProfile>(), err, Error: err);
         }
     }
 
@@ -208,6 +222,13 @@ internal sealed class EventPipeCpuSampler : IDisposable
         var respSize = BinaryPrimitives.ReadUInt16LittleEndian(hdr.AsSpan(14, 2));
         if (respSize > 20)
             _ = ReadExact(stopStream, respSize - 20);
+    }
+
+    private static bool IsDiagnosticsDisabledByEnv()
+    {
+        var v = Environment.GetEnvironmentVariable("DOTNET_EnableDiagnostics")
+            ?? Environment.GetEnvironmentVariable("COMPlus_EnableDiagnostics");
+        return string.Equals(v?.Trim(), "0", StringComparison.Ordinal);
     }
 
     private static bool TryLocateSelfIpcEndpoint(out string endpoint, out bool isNamedPipe)
@@ -346,46 +367,76 @@ internal sealed class EventPipeCpuSampler : IDisposable
         private readonly record struct MetadataInfo(string Provider, uint EventId);
         private readonly record struct MethodRange(ulong Start, ulong End, string ClassName, string MethodName, string FullName);
 
+        private const uint SupportedNetTraceVersion = 4;
+
+        private static NetTraceSampleResult ParseError(string message) =>
+            new(0, 0, 0, 0, new List<FunctionProfile>(), message, Error: message);
+
         public static NetTraceSampleResult Parse(byte[] data, TimeSpan elapsed, bool truncated)
         {
             if (data.Length < 32 || Encoding.ASCII.GetString(data, 0, 8) != "Nettrace")
-                return new NetTraceSampleResult(0, 0, 0, 0, new List<FunctionProfile>(), "Unexpected NetTrace header.");
+                return ParseError("Unsupported or invalid NetTrace stream: missing 'Nettrace' magic header (only NetTrace v4 is supported).");
 
             int pos = 8;
             int sigLen = (int)ReadU32(data, ref pos);
-            if (pos + sigLen > data.Length)
-                return new NetTraceSampleResult(0, 0, 0, 0, new List<FunctionProfile>(), "Truncated FastSerialization header.");
+            if (sigLen <= 0 || pos + sigLen > data.Length)
+                return ParseError("Truncated FastSerialization signature in NetTrace stream.");
+            var fastSerSig = Encoding.ASCII.GetString(data, pos, sigLen);
+            if (!string.Equals(fastSerSig, "!FastSerialization.1", StringComparison.Ordinal))
+                return ParseError($"Unsupported NetTrace FastSerialization header '{fastSerSig}' (expected '!FastSerialization.1' for NetTrace v4).");
             pos += sigLen;
 
             int ptrSize = 8;
+            bool sawTraceHeader = false;
             var blocks = new List<(string Name, int Offset, int Length)>();
 
             while (pos < data.Length)
             {
                 byte tag = data[pos++];
                 if (tag == 0x01) break; // NullReference marks end of stream
-                if (tag != 0x05) break; // BeginPrivateObject
-                if (pos + 2 > data.Length || data[pos] != 0x05 || data[pos + 1] != 0x01) break;
+                if (tag != 0x05)
+                    return ParseError($"Unexpected FastSerialization object tag 0x{tag:X2} at offset {pos - 1}.");
+                if (pos + 2 > data.Length || data[pos] != 0x05 || data[pos + 1] != 0x01)
+                    return ParseError($"Malformed FastSerialization TypeObject header at offset {pos}.");
                 pos += 2;
 
-                _ = ReadU32(data, ref pos); // version
-                _ = ReadU32(data, ref pos); // minReaderVersion
+                if (pos + 12 > data.Length)
+                    return ParseError("Truncated NetTrace TypeObject version header.");
+                uint version = ReadU32(data, ref pos);
+                uint minReaderVersion = ReadU32(data, ref pos);
                 int nameLen = (int)ReadU32(data, ref pos);
-                if (nameLen < 0 || pos + nameLen >= data.Length) break;
+                if (nameLen < 0 || pos + nameLen >= data.Length)
+                    return ParseError("Truncated NetTrace TypeObject name.");
                 var typeName = Encoding.ASCII.GetString(data, pos, nameLen);
                 pos += nameLen;
-                if (data[pos++] != 0x06) break; // EndObject (TypeObject)
+                if (data[pos++] != 0x06)
+                    return ParseError($"Missing EndObject marker for TypeObject '{typeName}'.");
 
                 if (typeName == "Trace")
                 {
-                    if (pos + 48 > data.Length) break;
+                    if (version != SupportedNetTraceVersion || minReaderVersion > SupportedNetTraceVersion)
+                    {
+                        return ParseError(
+                            $"Unsupported NetTrace format version {version} (minReaderVersion={minReaderVersion}); " +
+                            $"this parser only supports NetTrace v{SupportedNetTraceVersion}.");
+                    }
+                    if (pos + 48 > data.Length)
+                        return ParseError("Truncated NetTrace Trace header.");
+                    sawTraceHeader = true;
                     pos += 32; // SYSTEMTIME (16) + SyncTimeQPC (8) + QPCFreq (8)
                     ptrSize = (int)ReadU32(data, ref pos);
-                    if (ptrSize != 4 && ptrSize != 8) ptrSize = 8;
+                    if (ptrSize != 4 && ptrSize != 8)
+                        return ParseError($"Unsupported NetTrace pointer size {ptrSize}.");
                     pos += 12; // ProcessId (4) + NumberOfProcessors (4) + ExpectedCPUSamplingRate (4)
                 }
                 else
                 {
+                    if (minReaderVersion > SupportedNetTraceVersion)
+                    {
+                        return ParseError(
+                            $"Unsupported NetTrace block '{typeName}' version {version} (minReaderVersion={minReaderVersion}); " +
+                            $"this parser only supports NetTrace v{SupportedNetTraceVersion}.");
+                    }
                     if (pos + 4 > data.Length) break;
                     int blockSize = (int)ReadU32(data, ref pos);
                     pos += (-pos) & 3; // 4-byte alignment before block payload
@@ -396,6 +447,9 @@ internal sealed class EventPipeCpuSampler : IDisposable
 
                 if (pos >= data.Length || data[pos++] != 0x06) break; // EndObject (object)
             }
+
+            if (!sawTraceHeader)
+                return ParseError("NetTrace stream ended without a valid v4 Trace header.");
 
             var metadata = new Dictionary<uint, MetadataInfo>();
             var stacks = new Dictionary<uint, ulong[]>();

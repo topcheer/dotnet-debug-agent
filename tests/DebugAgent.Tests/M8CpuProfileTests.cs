@@ -179,6 +179,95 @@ public class M8CpuProfileTests
         }
     }
 
+    [Fact]
+    public void NetTraceParser_rejects_unknown_format_version_with_error_and_message_without_throwing()
+    {
+        // Synthetic NetTrace stream whose Trace TypeObject advertises version 99 (minReaderVersion 99).
+        var synthetic = BuildSyntheticNetTrace(traceVersion: 99, minReaderVersion: 99);
+
+        var parsed = EventPipeCpuSampler.NetTraceParser.Parse(synthetic, TimeSpan.FromSeconds(1), truncated: false);
+        Assert.NotNull(parsed.Error);
+        Assert.Contains("99", parsed.Error, StringComparison.Ordinal);
+        Assert.Contains("NetTrace", parsed.Error, StringComparison.OrdinalIgnoreCase);
+        Assert.Empty(parsed.Functions);
+        Assert.Equal(0, parsed.TotalSamples);
+
+        // Also check the bad-magic / unknown FastSerialization signature paths return an error without throwing.
+        var badMagic = EventPipeCpuSampler.NetTraceParser.Parse("NOTTRACE1234567890123456789012345678"u8.ToArray(), TimeSpan.FromSeconds(1), truncated: false);
+        Assert.NotNull(badMagic.Error);
+        Assert.Empty(badMagic.Functions);
+
+        // And when CpuProfileState publishes a parse error, stop_cpu_profile surfaces error + message + null top_functions/total_samples.
+        CpuProfileState.ResetForTests();
+        try
+        {
+            CpuProfileState.InjectCompletedParseResultForTests(parsed, TimeSpan.FromSeconds(1));
+            var stopped = ContractTool.Call("stop_cpu_profile");
+            foreach (var key in StopCommonKeys)
+                Assert.True(stopped.TryGetProperty(key, out _), $"missing stop_cpu_profile key {key}");
+            Assert.Equal(JsonValueKind.Null, stopped.GetProperty("total_samples").ValueKind);
+            Assert.Equal(JsonValueKind.Null, stopped.GetProperty("top_functions").ValueKind);
+            Assert.Contains("99", stopped.GetProperty("error").GetString() ?? "", StringComparison.Ordinal);
+            Assert.Contains("NetTrace", stopped.GetProperty("message").GetString() ?? "", StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            CpuProfileState.ResetForTests();
+        }
+    }
+
+    [Fact]
+    public void Start_cpu_profile_when_diagnostics_disabled_returns_honest_unavailable_without_throwing()
+    {
+        CpuProfileState.ResetForTests();
+        var prev = Environment.GetEnvironmentVariable("DOTNET_EnableDiagnostics");
+        try
+        {
+            Environment.SetEnvironmentVariable("DOTNET_EnableDiagnostics", "0");
+            var started = ContractTool.Call("start_cpu_profile", new() { ["duration_seconds"] = 2 });
+            foreach (var key in StartCommonKeys)
+                Assert.True(started.TryGetProperty(key, out _), $"missing start_cpu_profile key {key}");
+            Assert.Equal("started", started.GetProperty("status").GetString());
+            Assert.True(started.GetProperty("active").GetBoolean());
+            Assert.Equal(JsonValueKind.Null, started.GetProperty("error").ValueKind);
+            Assert.Equal("manual_only", started.GetProperty("dotnet").GetProperty("backend").GetString());
+            Assert.Contains("DOTNET_EnableDiagnostics", started.GetProperty("message").GetString() ?? "", StringComparison.Ordinal);
+
+            var stopped = ContractTool.Call("stop_cpu_profile");
+            Assert.Equal("stopped", stopped.GetProperty("status").GetString());
+            Assert.Equal("manual_only", stopped.GetProperty("dotnet").GetProperty("backend").GetString());
+            Assert.Contains("DOTNET_EnableDiagnostics", stopped.GetProperty("dotnet").GetProperty("sampler_note").GetString() ?? "", StringComparison.Ordinal);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("DOTNET_EnableDiagnostics", prev);
+            CpuProfileState.ResetForTests();
+        }
+    }
+
+    private static byte[] BuildSyntheticNetTrace(uint traceVersion, uint minReaderVersion)
+    {
+        using var ms = new MemoryStream();
+        using var bw = new BinaryWriter(ms, System.Text.Encoding.ASCII, leaveOpen: true);
+        bw.Write("Nettrace"u8);
+        var sig = "!FastSerialization.1"u8;
+        bw.Write((uint)sig.Length);
+        bw.Write(sig);
+        bw.Write((byte)0x05); // BeginPrivateObject (Trace)
+        bw.Write((byte)0x05); // BeginPrivateObject (TypeObject)
+        bw.Write((byte)0x01); // NullReference
+        bw.Write(traceVersion);
+        bw.Write(minReaderVersion);
+        var name = "Trace"u8;
+        bw.Write((uint)name.Length);
+        bw.Write(name);
+        bw.Write((byte)0x06); // EndObject (TypeObject)
+        bw.Write(new byte[48]); // Trace payload placeholder
+        bw.Write((byte)0x06); // EndObject (Trace)
+        bw.Write((byte)0x01); // NullReference (EOF)
+        return ms.ToArray();
+    }
+
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static long M8WorkerCpuBurn(int ms)
     {

@@ -39,6 +39,7 @@ public static class CpuProfileState
     private static int _lastExternalSamples;
     private static int _lastSampledThreads;
     private static string? _lastSamplerNote;
+    private static string? _lastParseError;
     private static string _lastBackend = "eventpipe";
     private static long _generation;
     private static readonly object _lock = new();
@@ -53,6 +54,7 @@ public static class CpuProfileState
     internal static int LastExternalSamples => _lastExternalSamples;
     internal static int LastSampledThreads => _lastSampledThreads;
     internal static string? LastSamplerNote => _lastSamplerNote;
+    internal static string? LastParseError => _lastParseError;
     internal static string LastBackend => _lastBackend;
 
     /// <summary>
@@ -89,6 +91,7 @@ public static class CpuProfileState
             _lastExternalSamples = 0;
             _lastSampledThreads = 0;
             _lastSamplerNote = null;
+            _lastParseError = null;
 
             _isProfiling = true;
             _activeDurationSeconds = durationSeconds;
@@ -237,11 +240,11 @@ public static class CpuProfileState
         {
             try
             {
-                parsed = samplerToStop.StopAndParse(end - start);
+                parsed = samplerToStop.StopAndParse(end - start, ToolExecutionContext.CurrentToken);
             }
             catch (Exception ex)
             {
-                parsed = new NetTraceSampleResult(0, 0, 0, 0, new List<FunctionProfile>(), ex.Message);
+                parsed = new NetTraceSampleResult(0, 0, 0, 0, new List<FunctionProfile>(), ex.Message, Error: ex.Message);
             }
         }
 
@@ -254,16 +257,18 @@ public static class CpuProfileState
             _hasCompletedRun = true;
             if (parsed != null)
             {
-                _sampledProfiles = parsed.Functions;
-                _lastTotalSamples = parsed.TotalSamples;
-                _lastManagedSamples = parsed.ManagedSamples;
-                _lastExternalSamples = parsed.ExternalSamples;
-                _lastSampledThreads = parsed.SampledThreads;
+                _sampledProfiles = parsed.Error == null ? parsed.Functions : new List<FunctionProfile>();
+                _lastTotalSamples = parsed.Error == null ? parsed.TotalSamples : 0;
+                _lastManagedSamples = parsed.Error == null ? parsed.ManagedSamples : 0;
+                _lastExternalSamples = parsed.Error == null ? parsed.ExternalSamples : 0;
+                _lastSampledThreads = parsed.Error == null ? parsed.SampledThreads : 0;
+                _lastParseError = parsed.Error;
                 if (!string.IsNullOrEmpty(parsed.DiagnosticNote))
                     _lastSamplerNote = parsed.DiagnosticNote;
             }
             else
             {
+                _lastParseError = null;
                 _lastTotalSamples = _manualProfiles.Values.Sum(p => p.SampleCount);
             }
         }
@@ -354,6 +359,26 @@ public static class CpuProfileState
             _lastExternalSamples = 0;
             _lastSampledThreads = 0;
             _lastSamplerNote = null;
+            _lastParseError = null;
+            _lastBackend = "eventpipe";
+        }
+    }
+
+    internal static void InjectCompletedParseResultForTests(NetTraceSampleResult parsed, TimeSpan elapsed)
+    {
+        lock (_lock)
+        {
+            _isProfiling = false;
+            _hasCompletedRun = true;
+            _profileEnd = DateTimeOffset.UtcNow;
+            _profileStart = _profileEnd - elapsed;
+            _sampledProfiles = parsed.Error == null ? parsed.Functions : new List<FunctionProfile>();
+            _lastTotalSamples = parsed.Error == null ? parsed.TotalSamples : 0;
+            _lastManagedSamples = parsed.Error == null ? parsed.ManagedSamples : 0;
+            _lastExternalSamples = parsed.Error == null ? parsed.ExternalSamples : 0;
+            _lastSampledThreads = parsed.Error == null ? parsed.SampledThreads : 0;
+            _lastParseError = parsed.Error;
+            _lastSamplerNote = parsed.DiagnosticNote;
             _lastBackend = "eventpipe";
         }
     }
@@ -521,6 +546,36 @@ public static class CpuProfileInspector
             var elapsed = CpuProfileState.ProfileEnd - CpuProfileState.ProfileStart;
             var elapsedSeconds = Math.Round(Math.Max(0, elapsed.TotalSeconds), 3);
             var counters = CpuProfileState.GetRuntimeCounters();
+            var parseError = CpuProfileState.LastParseError;
+
+            if (!string.IsNullOrEmpty(parseError))
+            {
+                return new Dictionary<string, object?>
+                {
+                    ["status"] = status,
+                    ["elapsed_seconds"] = elapsedSeconds,
+                    ["total_samples"] = null,
+                    ["top_functions"] = null,
+                    ["error"] = parseError,
+                    ["message"] = $"EventPipe profile capture could not be parsed: {parseError}",
+                    ["profile_duration_seconds"] = Math.Round(elapsedSeconds, 2),
+                    ["total_methods_profiled"] = 0,
+                    ["top_methods"] = null,
+                    ["runtime_counters"] = counters.Count > 0 ? counters : null,
+                    ["counter_note"] = counters.Count == 0
+                        ? "System.Runtime event counters need ~1s of runtime before the first tick arrives."
+                        : null,
+                    ["dotnet"] = new Dictionary<string, object?>
+                    {
+                        ["backend"] = CpuProfileState.LastBackend,
+                        ["managed_samples"] = 0,
+                        ["external_samples"] = 0,
+                        ["sampled_threads"] = 0,
+                        ["sampler_note"] = CpuProfileState.LastSamplerNote,
+                    },
+                };
+            }
+
             var totalSamples = CpuProfileState.GetTotalSamples();
 
             var topEntries = profiles
