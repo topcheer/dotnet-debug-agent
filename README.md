@@ -3,8 +3,8 @@
 An AI-powered runtime debugging agent that embeds directly into your ASP.NET Core application. Add one package reference, configure an LLM key, and chat with your live app at `/agent` to inspect DI services, configuration, health checks, logs, EF Core, cache, endpoints, memory, GC, and much more.
 
 [![NuGet](https://img.shields.io/nuget/v/DebugAgent.svg)](https://www.nuget.org/packages/DebugAgent/)
-![Tools](https://img.shields.io/badge/tools-84-blue)
-![Inspectors](https://img.shields.io/badge/inspectors-28-green)
+![Tools](https://img.shields.io/badge/tools-85-blue)
+![Inspectors](https://img.shields.io/badge/inspectors-29-green)
 ![.NET](https://img.shields.io/badge/.NET-8.0%2B-512BD4)
 ![NuGet](https://img.shields.io/badge/NuGet-DebugAgent-004880)
 
@@ -102,7 +102,7 @@ The LLM settings from step 3 are read from environment variables by the one-line
 `DebugAgent:Llm`), register with the configuration: `builder.Services.AddDebugAgent(builder.Configuration)` -
 environment variables still override the file values.
 
-## Inspectors & Tools (84 tools across 28 inspectors)
+## Inspectors & Tools (85 tools across 29 inspectors)
 
 **77 read-only tools** are offered to the model; the 3 mutating ones (`trigger_gc`, `set_log_level`,
 `clear_cache`) are hidden and refused until `DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true`.
@@ -254,6 +254,14 @@ Inspect authentication, authorization policies, and CORS configuration.
 | `get_auth_config` | Get authentication configuration (schemes, handlers, default scheme) |
 | `get_authorization_policies` | List all authorization policies and their requirements |
 | `get_cors_config` | Get CORS policy details (allowed origins, methods, headers) |
+
+### User Sessions (SessionInspector)
+
+ASP.NET Core's `ISession` is per-request and its built-in stores cannot enumerate sessions, so the host registers a view of its store with `SessionInspector.RegisterSessionStore(name, store)` (`ISessionStoreInspector`: `ListSessions`, `CountSessions`); session IDs are reported as an 8-character hash.
+
+| Tool | Description |
+|------|-------------|
+| `get_active_sessions` | Active user sessions from the registered session stores: per store the active count and the sessions (hashed ID, user, created, expires); `message` says how to register when nothing is |
 
 ### Error Tracking (ErrorTrackingInspector)
 
