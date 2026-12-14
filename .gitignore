@@ -12,6 +12,8 @@ secrets.json
 # Demo runtime artifacts
 *.db
 *.db-journal
+*.db-wal
+*.db-shm
 demo-recordings/
 node_modules/
 page-tests/page.html
