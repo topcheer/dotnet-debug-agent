@@ -209,7 +209,7 @@ internal static class AllocProfileState
         if (parsed.TickCount > 0 && !parsed.HadStacks)
         {
             sitesValue = null;
-            notes.Add($"The runtime reported {parsed.TickCount} allocation tick(s) but no calling stacks, so no site can be attributed; total_bytes is exact.");
+            notes.Add($"The runtime reported {parsed.TickCount} allocation tick(s) but no calling stacks, so no site can be attributed; total_bytes is exact. This is intermittent: call get_alloc_profile again, or use a shorter window.");
         }
         else
         {
@@ -225,7 +225,7 @@ internal static class AllocProfileState
         // Ticks the runtime sent without a usable stack: their bytes are in total_bytes but belong to no site.
         if (parsed.TicksWithoutStack > 0 && parsed.HadStacks)
         {
-            notes.Add($"{parsed.TicksWithoutStack} of {parsed.TickCount} allocation ticks came without a usable calling stack, so about {parsed.BytesUnattributed} bytes are not attributed to any site; total_bytes is exact.");
+            notes.Add($"{parsed.TicksWithoutStack} of {parsed.TickCount} allocation ticks came without a usable calling stack, so about {parsed.BytesUnattributed} bytes are not attributed to any site; total_bytes is exact. This is intermittent: call get_alloc_profile again, or use a shorter window.");
         }
 
         // The tool's own share, said at the top level when it dominates the figure.
