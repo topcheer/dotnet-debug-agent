@@ -3,7 +3,7 @@
 An AI-powered runtime debugging agent that embeds directly into your ASP.NET Core application. Add one package reference, configure an LLM key, and chat with your live app at `/agent` to inspect DI services, configuration, health checks, logs, EF Core, cache, endpoints, memory, GC, and much more.
 
 [![NuGet](https://img.shields.io/nuget/v/DebugAgent.svg)](https://www.nuget.org/packages/DebugAgent/)
-![Tools](https://img.shields.io/badge/tools-81-blue)
+![Tools](https://img.shields.io/badge/tools-82-blue)
 ![Inspectors](https://img.shields.io/badge/inspectors-27-green)
 ![.NET](https://img.shields.io/badge/.NET-8.0%2B-512BD4)
 ![NuGet](https://img.shields.io/badge/NuGet-DebugAgent-004880)
@@ -102,7 +102,7 @@ The LLM settings from step 3 are read from environment variables by the one-line
 `DebugAgent:Llm`), register with the configuration: `builder.Services.AddDebugAgent(builder.Configuration)` -
 environment variables still override the file values.
 
-## Inspectors & Tools (81 tools across 27 inspectors)
+## Inspectors & Tools (82 tools across 27 inspectors)
 
 **77 read-only tools** are offered to the model; the 3 mutating ones (`trigger_gc`, `set_log_level`,
 `clear_cache`) are hidden and refused until `DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true`.
@@ -264,6 +264,7 @@ Diagnose thread pool starvation, lock contention, and async state issues.
 | `get_thread_pool_starvation` | Detect thread pool starvation indicators and queue depth |
 | `get_lock_contention` | Get lock contention statistics and contention rate |
 | `get_async_state` | Inspect async state machine details and pending continuations |
+| `detect_deadlock` | Find threads deadlocked on locks, from the locks the host registered (`LockInspector.RegisterLock`) and the waits and ownership it recorded; `detection` is `unavailable` when nothing is registered, `heuristic` otherwise (no in-process stack walking on .NET) |
 
 ### Feature Flags (FeatureFlagInspector)
 
