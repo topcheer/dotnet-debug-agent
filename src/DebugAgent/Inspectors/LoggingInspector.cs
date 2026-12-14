@@ -10,35 +10,98 @@ namespace DebugAgents;
 /// </summary>
 public static class LoggingInspector
 {
-    [DebugTool("get_recent_logs", "Get recent log entries from the in-memory ring buffer")]
+    [DebugTool("get_recent_logs", "Recent log entries, newest first, filtered by level, source, text and age (the M8 get_log_buffer contract under this port's name)")]
     public static object GetRecentLogs(
-        [ToolParam("Maximum number of entries to return (default 20)")] int limit = 20,
-        [ToolParam("Minimum log level (Trace/Debug/Information/Warning/Error/Critical)")] string level = ""
-    )
+        [ToolParam("Entries to return, 1 to 200 (default 50)", Required = false)] int limit = 50,
+        [ToolParam("Lowest level to return: debug, info, warn, error, fatal (or the .NET names Trace, Debug, Information, Warning, Error, Critical)", Required = false)] string level = "",
+        [ToolParam("Only this logger: its category or a dotted prefix of it", Required = false)] string source = "",
+        [ToolParam("Only entries whose message holds this text (case-insensitive)", Required = false)] string contains = "",
+        [ToolParam("Only entries newer than this many seconds", Required = false)] int since_seconds = 0)
     {
+        var clampedLimit = limit > 0 ? Math.Clamp(limit, 1, 200) : 50;
+        var filters = new Dictionary<string, object?>
+        {
+            ["level"] = string.IsNullOrEmpty(level) ? null : level,
+            ["source"] = string.IsNullOrEmpty(source) ? null : source,
+            ["contains"] = string.IsNullOrEmpty(contains) ? null : contains,
+            ["since_seconds"] = since_seconds > 0 ? since_seconds : null,
+            ["limit"] = clampedLimit,
+        };
+
         var provider = AgentContext.Services?.GetService<InMemoryLoggerProvider>();
         if (provider == null)
-            return new { error = "InMemoryLoggerProvider not registered" };
+            return new Dictionary<string, object?>
+            {
+                ["total"] = 0,
+                ["returned"] = 0,
+                ["entries"] = new List<object>(),
+                ["filters"] = filters,
+                ["message"] = "InMemoryLoggerProvider not registered: add the agent with builder.Services.AddDebugAgent() so its logger provider captures the application's logs.",
+                ["error"] = "InMemoryLoggerProvider not registered",
+            };
 
         var entries = provider.GetEntries();
 
-        // Filter by level
-        if (!string.IsNullOrEmpty(level) && Enum.TryParse<LogLevel>(level, true, out var logLevel))
-            entries = entries.Where(e => e.Level >= logLevel).ToList();
-
-        var clampedLimit = Math.Clamp(limit > 0 ? limit : 20, 1, 200);
-        entries = entries.OrderByDescending(e => e.Timestamp).Take(clampedLimit).ToList();
-
-        var result = entries.Select(e => new
+        // The lowest level, from the contract's names or the .NET ones.
+        LogLevel? minimum = ParseLevel(level);
+        if (minimum.HasValue) entries = entries.Where(e => e.Level >= minimum.Value).ToList();
+        if (!string.IsNullOrEmpty(source))
+            entries = entries.Where(e => e.Category.Equals(source, StringComparison.OrdinalIgnoreCase)
+                                         || e.Category.StartsWith(source + ".", StringComparison.OrdinalIgnoreCase)).ToList();
+        if (!string.IsNullOrEmpty(contains))
+            entries = entries.Where(e => e.Message.Contains(contains, StringComparison.OrdinalIgnoreCase)).ToList();
+        if (since_seconds > 0)
         {
-            timestamp = e.Timestamp.ToString("HH:mm:ss.fff"),
+            var cutoff = DateTimeOffset.UtcNow.AddSeconds(-since_seconds);
+            entries = entries.Where(e => e.Timestamp >= cutoff).ToList();
+        }
+
+        var matching = entries.Count;
+        // Break equal-timestamp ties by arrival order so newest-first is deterministic even within a tick.
+        var result = entries
+            .Select((entry, index) => (entry, index))
+            .OrderByDescending(x => x.entry.Timestamp)
+            .ThenByDescending(x => x.index)
+            .Take(clampedLimit)
+            .Select(x => x.entry)
+            .Select(e => new
+        {
+            timestamp = e.Timestamp.ToString("yyyy-MM-dd'T'HH:mm:ss.fffzzz"),
             level = e.Level.ToString(),
+            source = e.Category,
             category = e.Category,
             message = SecretMasker.RedactString(e.Message),
-            exception = SecretMasker.RedactString(e.Exception?.Message ?? ""),
+            exception = e.Exception is null ? null : SecretMasker.RedactString(e.Exception.Message),
         }).ToList();
 
-        return new { total = result.Count, entries = result };
+        return new Dictionary<string, object?>
+        {
+            ["total"] = provider.GetEntries().Count,
+            ["returned"] = result.Count,
+            ["entries"] = result,
+            ["filters"] = filters,
+            ["message"] = result.Count == 0
+                ? (matching == 0 ? "No log entry matches these filters." : null)
+                : null,
+            ["dotnet"] = new Dictionary<string, object?> { ["matching"] = matching },
+        };
+    }
+
+    private static LogLevel? ParseLevel(string level)
+    {
+        if (string.IsNullOrWhiteSpace(level)) return null;
+        var name = level.Trim().ToLowerInvariant() switch
+        {
+            "trace" => "Trace",
+            "debug" => "Debug",
+            "info" or "information" => "Information",
+            "warn" or "warning" => "Warning",
+            "error" => "Error",
+            "fatal" or "critical" => "Critical",
+            "none" => "None",
+            _ => level.Trim(),
+        };
+        return Enum.TryParse<LogLevel>(name, true, out var parsed) ? parsed : null;
     }
 
     [DebugTool("search_logs", "Search log entries by keyword in message or category")]

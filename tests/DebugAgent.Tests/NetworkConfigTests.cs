@@ -285,13 +285,13 @@ public class NetworkConfigTests : IDisposable
         Assert.Equal("hostname", Assert.Single(hostname).Name);
         Assert.Equal("string", hostname[0].Value.GetProperty("type").GetString());
 
-        // README counts: 80 tools (77 read-only + 3 gated) across 27 inspectors.
-        Assert.Equal(80, registry.Names().Count);
-        Assert.Equal(77, registry.OfferedNames().Count);
+        // README counts: 88 tools (85 read-only + 3 gated) across 29 inspectors.
+        Assert.Equal(88, registry.Names().Count);
+        Assert.Equal(85, registry.OfferedNames().Count);
         var inspectors = typeof(DebugAgentExtensions).Assembly.GetTypes()
             .Count(t => t.GetMethods(BindingFlags.Public | BindingFlags.Static | BindingFlags.Instance)
                 .Any(m => m.GetCustomAttribute<DebugToolAttribute>() != null));
-        Assert.Equal(27, inspectors);
+        Assert.Equal(29, inspectors);
     }
 
     private sealed class EnvironmentScope : IDisposable

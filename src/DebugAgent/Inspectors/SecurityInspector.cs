@@ -1,6 +1,7 @@
 using System.Reflection;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
 
 namespace DebugAgents;
 
@@ -135,80 +136,132 @@ public static class SecurityInspector
         };
     }
 
-    [DebugTool("get_cors_config", "Show CORS configuration (allowed origins, methods, headers, credentials)")]
+    // ── get_cors_config (M8 contract) ────────────────────────────────────────────
+    //
+    // The common keys of the contract are added next to the keys the tool had (`default_policy_name`,
+    // `default_policy`). The policy is read from AspNetCore.Cors when the host has one; otherwise what is
+    // in effect is the agent's own CORS policy (DEBUG_AGENT_CORS_ORIGIN), reported with source `debug-agent`.
+
+    [DebugTool("get_cors_config", "CORS policy in effect: allowed origins, methods, headers, exposed headers, credentials, preflight max age and where it was read from (the host's AspNetCore.Cors policy, or the agent's own)")]
     public static object GetCorsConfig()
     {
         var services = AgentContext.Services;
         if (services == null)
-            return new { error = "Service provider not available" };
+            return CorsAnswer(false, null, null, null, null, null, null, null, null,
+                "Service provider not available: the agent was not added with AddDebugAgent(), so neither the host's CORS policy nor the agent's own can be read.",
+                error: "Service provider not available");
 
+        Dictionary<string, object?>? fromHost = null;
         try
         {
             var corsOptionsType = Type.GetType("Microsoft.AspNetCore.Cors.Infrastructure.CorsOptions, Microsoft.AspNetCore.Cors")
-                ?? Type.GetType("Microsoft.AspNetCore.Cors.Infrastructure.CorsOptions, Microsoft.AspNetCore.Cors.Infrastructure")!;
-
-            if (corsOptionsType == null)
-                return new { error = "CorsOptions type not found (CORS not referenced)" };
-
-            var corsOptions = services.GetService(corsOptionsType);
-            if (corsOptions == null)
-                return new { error = "CORS not configured. Call AddCors() in startup." };
-
-            // Access the policy map
-            var policyMapField = corsOptionsType.GetField("_policies", BindingFlags.NonPublic | BindingFlags.Instance)
-                ?? corsOptionsType.GetField("_policyMap", BindingFlags.NonPublic | BindingFlags.Instance);
-            var policyMapProp = corsOptionsType.GetProperty("PolicyMap", BindingFlags.NonPublic | BindingFlags.Instance)
-                ?? corsOptionsType.GetProperty("DefaultPolicyName", BindingFlags.Public | BindingFlags.Instance);
-
-            var result = new Dictionary<string, object?>();
-            result["default_policy_name"] = corsOptionsType.GetProperty("DefaultPolicyName")?.GetValue(corsOptions);
-
-            // Try to get default policy
-            var getDefaultPolicy = corsOptionsType.GetMethod("GetPolicy", BindingFlags.Public | BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Instance);
-            if (getDefaultPolicy != null)
+                ?? Type.GetType("Microsoft.AspNetCore.Cors.Infrastructure.CorsOptions, Microsoft.AspNetCore.Cors.Infrastructure");
+            if (corsOptionsType != null)
             {
-                try
+                // AddCors registers IOptions<CorsOptions>; a CorsOptions instance itself is accepted too.
+                var wrapped = services.GetService(typeof(IOptions<>).MakeGenericType(corsOptionsType));
+                var corsOptions = wrapped?.GetType().GetProperty("Value")?.GetValue(wrapped) ?? services.GetService(corsOptionsType);
+                if (corsOptions != null)
                 {
-                    var defaultPolicy = getDefaultPolicy.Invoke(corsOptions, new object?[] { null });
-                    if (defaultPolicy != null)
-                    {
-                        var pType = defaultPolicy.GetType();
-                        var originsProp = pType.GetProperty("Origins");
-                        var methodsProp = pType.GetProperty("Methods");
-                        var headersProp = pType.GetProperty("Headers");
-                        var allowAnyOriginProp = pType.GetProperty("AllowAnyOrigin");
-                        var allowAnyMethodProp = pType.GetProperty("AllowAnyMethod");
-                        var allowAnyHeaderProp = pType.GetProperty("AllowAnyHeader");
-                        var allowCredentialsProp = pType.GetProperty("AllowCredentials");
-                        var allowAnyOrigin = allowAnyOriginProp?.GetValue(defaultPolicy) as bool?;
-                        var allowAnyMethod = allowAnyMethodProp?.GetValue(defaultPolicy) as bool?;
-                        var allowAnyHeader = allowAnyHeaderProp?.GetValue(defaultPolicy) as bool?;
-                        var allowCredentials = allowCredentialsProp?.GetValue(defaultPolicy) as bool?;
-
-                        var origins = originsProp?.GetValue(defaultPolicy) as System.Collections.Generic.HashSet<string>;
-                        var methods = methodsProp?.GetValue(defaultPolicy) as System.Collections.Generic.HashSet<string>;
-                        var headers = headersProp?.GetValue(defaultPolicy) as System.Collections.Generic.HashSet<string>;
-
-                        result["default_policy"] = new
-                        {
-                            allow_any_origin = allowAnyOrigin,
-                            allow_any_method = allowAnyMethod,
-                            allow_any_header = allowAnyHeader,
-                            allow_credentials = allowCredentials,
-                            allowed_origins = origins != null ? string.Join(", ", origins) : "",
-                            allowed_methods = methods != null ? string.Join(", ", methods) : "",
-                            allowed_headers = headers != null ? string.Join(", ", headers) : "",
-                        };
-                    }
+                    var defaultPolicyName = corsOptionsType.GetProperty("DefaultPolicyName")?.GetValue(corsOptions);
+                    var getPolicy = corsOptionsType.GetMethod("GetPolicy");
+                    // GetPolicy throws on a null name: the default policy lives under DefaultPolicyName.
+                    var policy = defaultPolicyName == null ? null : getPolicy?.Invoke(corsOptions, new[] { defaultPolicyName });
+                    if (policy != null)
+                        fromHost = HostPolicy(policy, defaultPolicyName);
                 }
-                catch { }
             }
+        }
+        catch { /* CORS not referenced or not configured: the agent's own policy applies */ }
 
-            return result;
-        }
-        catch (Exception ex)
-        {
-            return new { error = $"Failed to read CORS config: {ex.Message}" };
-        }
+        if (fromHost != null)
+            return fromHost;
+
+        // The agent's own policy: the middleware sends these headers on every agent route.
+        var cfg = services.GetService<AgentConfig>();
+        if (cfg == null)
+            return CorsAnswer(false, null, null, null, null, null, null, null, null,
+                "No CORS policy found: the host has none (AddCors) and the agent's own configuration is not registered.");
+
+        var origin = string.IsNullOrEmpty(cfg.CorsOrigin) ? "*" : cfg.CorsOrigin;
+        var sameOriginOnly = origin == "*" && !string.IsNullOrEmpty(cfg.ApiKey);
+        return CorsAnswer(
+            detected: true,
+            source: "debug-agent",
+            origins: sameOriginOnly ? new List<string>() : new List<string> { origin },
+            allowAllOrigins: origin == "*" && !sameOriginOnly,
+            methods: new List<string> { "GET", "POST", "OPTIONS" },
+            headers: new List<string> { "Content-Type", "Authorization", "X-API-Key" },
+            exposeHeaders: null,
+            allowCredentials: false,
+            maxAge: null,
+            message: sameOriginOnly
+                ? "Same-origin only: an API key is set and DEBUG_AGENT_CORS_ORIGIN is *, so the agent sends no CORS headers."
+                : "The host has no CORS policy; this is the debug agent's own policy (DEBUG_AGENT_CORS_ORIGIN).");
     }
+
+    private static Dictionary<string, object?> HostPolicy(object policy, object? defaultPolicyName)
+    {
+        var type = policy.GetType();
+        var allowAnyOrigin = type.GetProperty("AllowAnyOrigin")?.GetValue(policy) as bool? ?? false;
+        var allowAnyMethod = type.GetProperty("AllowAnyMethod")?.GetValue(policy) as bool? ?? false;
+        var allowAnyHeader = type.GetProperty("AllowAnyHeader")?.GetValue(policy) as bool? ?? false;
+        var allowCredentials = (type.GetProperty("SupportsCredentials")?.GetValue(policy) as bool? ?? false)
+            || (type.GetProperty("AllowCredentials")?.GetValue(policy) as bool? ?? false);
+        var maxAge = type.GetProperty("PreflightMaxAge")?.GetValue(policy) as TimeSpan?;
+        List<string> ListOf(string property)
+        {
+            var values = type.GetProperty(property)?.GetValue(policy) as System.Collections.IEnumerable;
+            return values?.Cast<object?>().Select(v => v?.ToString() ?? "").Where(v => v.Length > 0).ToList() ?? new List<string>();
+        }
+
+        var origins = ListOf("Origins");
+        var methods = ListOf("Methods");
+        var headers = ListOf("Headers");
+        var exposed = ListOf("ExposedHeaders");
+
+        var answer = CorsAnswer(
+            detected: true,
+            source: "AspNetCore.Cors",
+            origins: allowAnyOrigin ? new List<string> { "*" } : origins.Count > 0 ? origins : null,
+            allowAllOrigins: allowAnyOrigin,
+            methods: (allowAnyMethod ? new List<string> { "*" } : methods).Select(m => m.ToUpperInvariant()).ToList(),
+            headers: allowAnyHeader ? new List<string> { "*" } : headers.Count > 0 ? headers : null,
+            exposeHeaders: exposed.Count > 0 ? exposed : null,
+            allowCredentials: allowCredentials,
+            maxAge: maxAge.HasValue ? (int?)Math.Round(maxAge.Value.TotalSeconds) : null,
+            message: null);
+        answer["default_policy_name"] = defaultPolicyName;
+        answer["default_policy"] = new
+        {
+            allow_any_origin = allowAnyOrigin,
+            allow_any_method = allowAnyMethod,
+            allow_any_header = allowAnyHeader,
+            allow_credentials = allowCredentials,
+            allowed_origins = string.Join(", ", origins),
+            allowed_methods = string.Join(", ", methods),
+            allowed_headers = string.Join(", ", headers),
+        };
+        return answer;
+    }
+
+    private static Dictionary<string, object?> CorsAnswer(
+        bool detected, string? source, List<string>? origins, bool? allowAllOrigins, List<string>? methods,
+        List<string>? headers, List<string>? exposeHeaders, bool? allowCredentials, int? maxAge, string? message,
+        string? error = null) => new()
+    {
+        ["detected"] = detected,
+        ["source"] = source,
+        ["origins"] = origins,
+        ["allow_all_origins"] = allowAllOrigins,
+        ["methods"] = methods,
+        ["headers"] = headers,
+        ["expose_headers"] = exposeHeaders,
+        ["allow_credentials"] = allowCredentials,
+        ["max_age"] = maxAge,
+        ["message"] = message,
+        ["default_policy_name"] = null,
+        ["default_policy"] = null,
+        ["error"] = error,
+    };
 }
