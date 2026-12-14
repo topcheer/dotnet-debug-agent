@@ -98,8 +98,13 @@ internal static class SecretMasker
         @"\b(Bearer|Basic)\s+(?!\[REDACTED\])([A-Za-z0-9._~+/=-]{6,})",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+    // Rule R7 (docs/design/m8-rules.md, revised 2026-12-14): eyJ, at least 4 base64url characters,
+    // then two or more dot-separated segments, later ones possibly empty (an encrypted token whose
+    // key is not in it has an empty second segment). Every further segment belongs to the token, so
+    // a five-segment token is masked whole, never its first three segments. \b stands in for the
+    // lookarounds that forbid a letter, digit or underscore right next to the token.
     private static readonly Regex JwtRegex = new(
-        @"\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b",
+        @"\beyJ[A-Za-z0-9_-]{4,}(?:\.[A-Za-z0-9_-]*){2,}\b",
         RegexOptions.Compiled);
 
     private static readonly Regex SecretPrefixRegex = new(
