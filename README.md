@@ -3,7 +3,7 @@
 An AI-powered runtime debugging agent that embeds directly into your ASP.NET Core application. Add one package reference, configure an LLM key, and chat with your live app at `/agent` to inspect DI services, configuration, health checks, logs, EF Core, cache, endpoints, memory, GC, and much more.
 
 [![NuGet](https://img.shields.io/nuget/v/DebugAgent.svg)](https://www.nuget.org/packages/DebugAgent/)
-![Tools](https://img.shields.io/badge/tools-85-blue)
+![Tools](https://img.shields.io/badge/tools-86-blue)
 ![Inspectors](https://img.shields.io/badge/inspectors-29-green)
 ![.NET](https://img.shields.io/badge/.NET-8.0%2B-512BD4)
 ![NuGet](https://img.shields.io/badge/NuGet-DebugAgent-004880)
@@ -102,7 +102,7 @@ The LLM settings from step 3 are read from environment variables by the one-line
 `DebugAgent:Llm`), register with the configuration: `builder.Services.AddDebugAgent(builder.Configuration)` -
 environment variables still override the file values.
 
-## Inspectors & Tools (85 tools across 29 inspectors)
+## Inspectors & Tools (86 tools across 29 inspectors)
 
 **77 read-only tools** are offered to the model; the 3 mutating ones (`trigger_gc`, `set_log_level`,
 `clear_cache`) are hidden and refused until `DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true`.
@@ -411,6 +411,7 @@ Inspect Redis connection info and connection pool statistics.
 |------|-------------|
 | `get_redis_info` | Get Redis server info (version, memory, connected clients) |
 | `get_redis_pool_stats` | Get Redis connection pool stats (pool size, utilization) |
+| `get_redis_latency` | Redis PING latency per client (min, avg, max over 1 to 50 samples, 2 s per PING, 10 s in total) for the clients registered with `RedisInspector.RegisterRedisClient` or the `IConnectionMultiplexer` in DI |
 
 ### WebSockets (WebSocketInspector)
 

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Reflection;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
@@ -337,4 +338,175 @@ public static class RedisInspector
 
         return null;
     }
+
+    // ── get_redis_latency (M8 contract) ────────────────────────────────────────────
+
+    private static readonly Dictionary<string, IRedisPingClient> RegisteredClients = new(StringComparer.Ordinal);
+    private static readonly object ClientsGate = new();
+
+    /// <summary>Registers a Redis client whose round-trip time <c>get_redis_latency</c> measures with PING.</summary>
+    public static void RegisterRedisClient(string name, IRedisPingClient client)
+    {
+        if (string.IsNullOrWhiteSpace(name) || client == null) return;
+        lock (ClientsGate) RegisteredClients[name] = client;
+    }
+
+    /// <summary>Removes a registered Redis client.</summary>
+    public static void UnregisterRedisClient(string name)
+    {
+        lock (ClientsGate) RegisteredClients.Remove(name);
+    }
+
+    internal static void ResetForTests()
+    {
+        lock (ClientsGate) RegisteredClients.Clear();
+    }
+
+    /// <summary>Total budget of one measurement and the limit of a single PING (the contract's timeouts).</summary>
+    internal static TimeSpan LatencyBudget = TimeSpan.FromSeconds(10);
+    internal static TimeSpan PingTimeout = TimeSpan.FromSeconds(2);
+
+    [DebugTool("get_redis_latency", "Redis PING latency per client: min, avg and max over `samples` PINGs (1 to 50, default 10; 2 s per PING, 10 s in total) for the clients registered with RedisInspector.RegisterRedisClient or the IConnectionMultiplexer in DI")]
+    public static async Task<object> GetRedisLatency(
+        [ToolParam("Only this client; omitted: every registered client", Required = false)] string? client_name = null,
+        [ToolParam("Number of PING samples, 1 to 50 (default 10)", Required = false)] int samples = 10)
+    {
+        var count = samples > 0 ? Math.Clamp(samples, 1, 50) : 10;
+
+        List<(string Name, IRedisPingClient Client, string? Endpoint)> clients;
+        lock (ClientsGate)
+        {
+            clients = RegisteredClients
+                .Where(c => string.IsNullOrEmpty(client_name) || c.Key == client_name)
+                .OrderBy(c => c.Key, StringComparer.Ordinal)
+                .Select(c => (c.Key, c.Value, (string?)null))
+                .ToList();
+        }
+
+        // Without a registered client the IConnectionMultiplexer in DI is measured (one per endpoint).
+        string? endpoint = null;
+        string? serverVersion = null;
+        if (clients.Count == 0 && string.IsNullOrEmpty(client_name))
+        {
+            var multiplexer = GetMultiplexer();
+            var pingClient = multiplexer == null ? null : MultiplexerPingClient.TryCreate(multiplexer, ref endpoint, ref serverVersion);
+            if (pingClient != null)
+                clients.Add((string.IsNullOrEmpty(endpoint) ? "connection-multiplexer" : endpoint, pingClient, endpoint));
+        }
+
+        var results = new List<Dictionary<string, object?>>();
+        var budget = Stopwatch.StartNew();
+        foreach (var (name, client, clientEndpoint) in clients)
+        {
+            var latencies = new List<double>(count);
+            var failed = 0;
+            string? error = null;
+            var budgetExceeded = false;
+            for (var i = 0; i < count; i++)
+            {
+                if (budget.Elapsed > LatencyBudget)
+                {
+                    budgetExceeded = true;
+                    break;
+                }
+
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ToolExecutionContext.CurrentToken);
+                timeout.CancelAfter(PingTimeout);
+                var started = Stopwatch.GetTimestamp();
+                try
+                {
+                    await client.PingAsync(timeout.Token).ConfigureAwait(false);
+                    latencies.Add(Math.Round(Stopwatch.GetElapsedTime(started).TotalMilliseconds, 3));
+                }
+                catch (OperationCanceledException) when (!ToolExecutionContext.CurrentToken.IsCancellationRequested)
+                {
+                    failed++;
+                    error = $"PING timed out after {(int)PingTimeout.TotalSeconds} s";
+                }
+                catch (Exception e)
+                {
+                    failed++;
+                    error = SecretMasker.RedactString(e.Message);
+                }
+            }
+
+            results.Add(new Dictionary<string, object?>
+            {
+                ["name"] = name,
+                ["samples"] = count,
+                ["successful_pings"] = latencies.Count,
+                ["failed_pings"] = failed,
+                ["min_ms"] = latencies.Count > 0 ? latencies.Min() : null,
+                ["avg_ms"] = latencies.Count > 0 ? Math.Round(latencies.Average(), 3) : null,
+                ["max_ms"] = latencies.Count > 0 ? latencies.Max() : null,
+                ["error"] = error,
+                ["budget_exceeded"] = budgetExceeded,
+                ["endpoint"] = clientEndpoint,
+            });
+        }
+
+        return new Dictionary<string, object?>
+        {
+            ["client_count"] = clients.Count,
+            ["clients"] = results,
+            ["message"] = clients.Count == 0
+                ? "No Redis client to measure: register one with RedisInspector.RegisterRedisClient(name, client) (IRedisPingClient.PingAsync), or register IConnectionMultiplexer in DI."
+                : null,
+            ["dotnet"] = new Dictionary<string, object?>
+            {
+                ["endpoint"] = endpoint is null ? null : SecretMasker.MaskConnectionString(endpoint),
+                ["server_version"] = serverVersion,
+            },
+        };
+    }
+
+    // Pings through an IConnectionMultiplexer by reflection (no hard dependency on StackExchange.Redis).
+    private sealed class MultiplexerPingClient(object multiplexer) : IRedisPingClient
+    {
+        public async Task<TimeSpan> PingAsync(CancellationToken cancellationToken)
+        {
+            var database = multiplexer.GetType().GetMethod("GetDatabase", Type.EmptyTypes)?.Invoke(multiplexer, null)
+                ?? throw new InvalidOperationException("IConnectionMultiplexer.GetDatabase returned null");
+            var ping = database.GetType().GetMethods().FirstOrDefault(m =>
+                m.Name == "PingAsync" && m.GetParameters().Length == 1 && m.GetParameters()[0].ParameterType.IsEnum && m.GetParameters()[0].HasDefaultValue)
+                ?? throw new InvalidOperationException("IDatabase.PingAsync not found");
+            var task = (Task<TimeSpan>)(ping.Invoke(database, BindingFlags.OptionalParamBinding, null, new object?[] { Type.Missing }, null)
+                ?? throw new InvalidOperationException("IDatabase.PingAsync returned null"));
+            return await task.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        public static IRedisPingClient? TryCreate(object multiplexer, ref string? endpoint, ref string? serverVersion)
+        {
+            try
+            {
+                var type = multiplexer.GetType();
+                endpoint = type.GetProperty("Configuration")?.GetValue(multiplexer)?.ToString();
+                try
+                {
+                    // The server version needs a connected endpoint; when that is not at hand it stays null.
+                    var endpoints = type.GetMethod("GetEndpoints", Type.EmptyTypes)?.Invoke(multiplexer, null) as System.Collections.IEnumerable;
+                    var first = endpoints?.Cast<object?>().FirstOrDefault();
+                    if (first != null)
+                    {
+                        var server = type.GetMethod("GetServer", new[] { first.GetType() })?.Invoke(multiplexer, new[] { first });
+                        serverVersion = server?.GetType().GetProperty("Version")?.GetValue(server)?.ToString();
+                    }
+                }
+                catch { }
+                return new MultiplexerPingClient(multiplexer);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+    }
+}
+
+/// <summary>
+/// A Redis client whose round-trip time <c>get_redis_latency</c> measures: one PING per call, honouring the token.
+/// </summary>
+public interface IRedisPingClient
+{
+    Task<TimeSpan> PingAsync(CancellationToken cancellationToken);
 }
