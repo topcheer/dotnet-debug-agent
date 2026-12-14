@@ -29,6 +29,54 @@ public static class RuntimeInspector
     }
 
     private static readonly object _gcLock = new();
+
+    /// <summary>
+    /// M8 contract `get_gc_stats`: the common keys every port emits plus the .NET detail under `dotnet`.
+    /// .NET has no cumulative pause counter, so <c>pause_total_ms</c> and <c>last_gc</c> are null; the pause
+    /// share of the last collection is <c>dotnet.pause_time_percentage</c>.
+    /// </summary>
+    [DebugTool("get_gc_stats", "Garbage collector statistics: collections per generation, live heap size, heap size per generation after the last collection, fragmentation, pinned objects")]
+    public static object GetGcStats()
+    {
+        var info = GC.GetGCMemoryInfo();
+
+        var generationCounts = new Dictionary<string, object?>();
+        var dotnet = new Dictionary<string, object?>();
+        var collectionCount = 0;
+        for (var gen = 0; gen <= GC.MaxGeneration; gen++)
+        {
+            var count = GC.CollectionCount(gen);
+            collectionCount += count;
+            generationCounts[$"gen{gen}"] = count;
+            dotnet[$"gen{gen}_collections"] = count;
+        }
+
+        var generationSizes = new Dictionary<string, object?>();
+        var generationInfo = info.GenerationInfo;
+        for (var gen = 0; gen <= GC.MaxGeneration && gen < generationInfo.Length; gen++)
+            generationSizes[$"gen{gen}_size"] = generationInfo[gen].SizeAfterBytes;
+
+        dotnet["max_generation"] = GC.MaxGeneration;
+        dotnet["generation_sizes"] = generationSizes;
+        dotnet["fragmented_bytes"] = info.FragmentedBytes;
+        dotnet["pinned_object_count"] = info.PinnedObjectsCount;
+        dotnet["finalization_pending"] = info.FinalizationPendingCount;
+        dotnet["server_gc"] = GCSettings.IsServerGC;
+        dotnet["latency_mode"] = GCSettings.LatencyMode.ToString();
+        dotnet["pause_time_percentage"] = Math.Round(info.PauseTimePercentage, 2);
+        dotnet["total_allocated_bytes"] = GC.GetTotalAllocatedBytes(precise: false);
+
+        return new Dictionary<string, object?>
+        {
+            ["collection_count"] = collectionCount,
+            ["generation_counts"] = generationCounts,
+            ["pause_total_ms"] = null,
+            ["heap_size_bytes"] = GC.GetTotalMemory(false),
+            ["last_gc"] = null,
+            ["error"] = null,
+            ["dotnet"] = dotnet,
+        };
+    }
     private static long _lastGcTicks;
     internal static TimeSpan GcCooldown = TimeSpan.FromSeconds(10);
 
