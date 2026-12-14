@@ -13,9 +13,11 @@ namespace DebugAgent.Tests;
 
 // M8 contract `get_health_detail`: run one registered health check by name; every common key is present
 // whatever happened, with `error` saying why nothing ran.
-[Collection("ContractTools")]
-public class M8HealthDetailTests
+[Collection("MutatingFlag")]
+public class M8HealthDetailTests : IDisposable
 {
+    public M8HealthDetailTests() => AgentContext.ResetForTests();
+    public void Dispose() => AgentContext.ResetForTests();
     [Fact]
     public void get_health_detail_without_a_host_returns_every_common_key()
     {

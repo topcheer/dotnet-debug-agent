@@ -78,6 +78,7 @@ public static class SessionInspector
         var reported = new List<Dictionary<string, object?>>();
         var total = 0;
         int? counted = 0;
+        var anyDisposed = false;
         foreach (var (name, store) in stores)
         {
             try
@@ -102,8 +103,22 @@ public static class SessionInspector
                         session_id = HashSessionId(s.SessionId),
                         user = s.User is null ? null : SecretMasker.RedactString(s.User),
                         created_at = s.CreatedAt?.ToString("yyyy-MM-dd'T'HH:mm:sszzz"),
-                        expires_at = s.ExpiresAt?.ToString("yyyy-MM-dd'T'HH:mm:sszzz"),                    }).ToList(),
+                        expires_at = s.ExpiresAt?.ToString("yyyy-MM-dd'T'HH:mm:sszzz"),
+                    }).ToList(),
                     ["error"] = null,
+                    ["message"] = null,
+                });
+            }
+            catch (ObjectDisposedException)
+            {
+                anyDisposed = true;
+                reported.Add(new Dictionary<string, object?>
+                {
+                    ["name"] = name,
+                    ["active_count"] = null,
+                    ["sessions"] = null,
+                    ["error"] = null,
+                    ["message"] = "Registered session store is unavailable (disposed); re-register an active store or unregister the disposed one.",
                 });
             }
             catch (Exception e)
@@ -114,17 +129,26 @@ public static class SessionInspector
                     ["active_count"] = null,
                     ["sessions"] = null,
                     ["error"] = e.Message,
+                    ["message"] = null,
                 });
             }
+        }
+
+        string? topMessage = null;
+        if (Stores.Count == 0)
+        {
+            topMessage = "No session store registered: ASP.NET Core's own stores cannot enumerate sessions, so register a view of yours with SessionInspector.RegisterSessionStore(name, store) (ISessionStoreInspector: ListSessions, CountSessions).";
+        }
+        else if (anyDisposed)
+        {
+            topMessage = "One or more registered session stores are unavailable (disposed).";
         }
 
         return new Dictionary<string, object?>
         {
             ["total_sessions"] = total,
             ["stores"] = reported,
-            ["message"] = Stores.Count == 0
-                ? "No session store registered: ASP.NET Core's own stores cannot enumerate sessions, so register a view of yours with SessionInspector.RegisterSessionStore(name, store) (ISessionStoreInspector: ListSessions, CountSessions)."
-                : null,
+            ["message"] = topMessage,
             ["dotnet"] = new Dictionary<string, object?>
             {
                 ["session_options"] = SessionOptionsInfo(),

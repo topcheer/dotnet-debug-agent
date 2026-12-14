@@ -196,6 +196,7 @@ public static class BackgroundServiceInspector
 
         var unknownName = !string.IsNullOrEmpty(job_name) && jobs.Count == 0 && Jobs.Count > 0;
 
+        var (hostState, hostDisposed) = HostedServiceState();
         var entries = jobs.Select(j =>
         {
             var ordered = j.Job.Runs.OrderByDescending(r => r.RecordedAt).ToList();
@@ -218,9 +219,21 @@ public static class BackgroundServiceInspector
                     error = r.Error,
                 }).ToList(),
                 ["service_type"] = HostedServiceTypeOf(j.Name),
-                ["state"] = HostedServiceState(),
+                ["state"] = hostState,
             };
         }).ToList();
+
+        string? message = null;
+        if (Jobs.Count == 0)
+        {
+            message = hostDisposed
+                ? "Host service provider is unavailable (disposed) and no job runs are recorded: name your jobs with BackgroundServiceInspector.RegisterJob(name) and record each run with RecordJobExecution(name, duration, success, error)."
+                : "No job recorded: name your jobs with BackgroundServiceInspector.RegisterJob(name) and record each run with RecordJobExecution(name, duration, success, error).";
+        }
+        else if (hostDisposed)
+        {
+            message = "Host service provider is unavailable (disposed); returning recorded job runs without live host state.";
+        }
 
         return new Dictionary<string, object?>
         {
@@ -228,13 +241,11 @@ public static class BackgroundServiceInspector
             ["jobs"] = entries,
             ["available"] = unknownName ? Jobs.Keys.OrderBy(k => k, StringComparer.Ordinal).ToList() : null,
             ["error"] = unknownName ? $"No job named '{job_name}'" : null,
-            ["message"] = Jobs.Count == 0
-                ? "No job recorded: name your jobs with BackgroundServiceInspector.RegisterJob(name) and record each run with RecordJobExecution(name, duration, success, error)."
-                : null,
+            ["message"] = message,
             ["dotnet"] = new Dictionary<string, object?>
             {
                 ["service_type"] = jobs.Count == 1 ? HostedServiceTypeOf(jobs[0].Name) : null,
-                ["state"] = HostedServiceState(),
+                ["state"] = hostState,
             },
         };
     }
@@ -249,13 +260,21 @@ public static class BackgroundServiceInspector
         return match?.FullName;
     }
 
-    // Started once the host application has started, Stopped once it is stopping or stopped; null without a host.
-    private static string? HostedServiceState()
+    // Started once the host application has started, Stopped once it is stopping or stopped; null without a host
+    // or once the host's service provider has been disposed.
+    private static (string? State, bool Disposed) HostedServiceState()
     {
-        var lifetime = AgentContext.Services?.GetService<Microsoft.Extensions.Hosting.IHostApplicationLifetime>();
-        if (lifetime == null) return null;
-        if (lifetime.ApplicationStopping.IsCancellationRequested || lifetime.ApplicationStopped.IsCancellationRequested) return "Stopped";
-        if (lifetime.ApplicationStarted.IsCancellationRequested) return "Started";
-        return null;
+        if (!AgentContext.TryGetService<Microsoft.Extensions.Hosting.IHostApplicationLifetime>(out var lifetime, out var disposed))
+            return (null, disposed);
+        try
+        {
+            if (lifetime!.ApplicationStopping.IsCancellationRequested || lifetime.ApplicationStopped.IsCancellationRequested) return ("Stopped", false);
+            if (lifetime.ApplicationStarted.IsCancellationRequested) return ("Started", false);
+            return (null, false);
+        }
+        catch (ObjectDisposedException)
+        {
+            return (null, true);
+        }
     }
 }

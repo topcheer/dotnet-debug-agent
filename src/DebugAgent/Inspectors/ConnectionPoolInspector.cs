@@ -127,9 +127,18 @@ public static class ConnectionPoolInspector
         List<double> samples;
         int timedOut;
         lock (pool.Samples) { samples = pool.Samples.ToList(); timedOut = pool.TimedOut; }
-        var snapshot = SafeSnapshot(pool);
+        var (snapshot, snapshotDisposed) = SafeSnapshot(pool);
 
         var measured = samples.Count > 0;
+        string? message = null;
+        if (snapshotDisposed)
+        {
+            message = "Pool snapshot target is unavailable (disposed); driver counters could not be read.";
+        }
+        else if (!measured)
+        {
+            message = "No acquisition timed for this pool: time them with ConnectionPoolInspector.RecordAcquire(poolName, waitMs).";
+        }
         return new Dictionary<string, object?>
         {
             ["name"] = name,
@@ -142,7 +151,7 @@ public static class ConnectionPoolInspector
             ["timeout_count"] = snapshot?.TimeoutCount ?? (measured || timedOut > 0 ? timedOut : (int?)null),
             ["threads_waiting"] = snapshot?.Waiting,
             ["estimated"] = false,
-            ["message"] = measured ? null : "No acquisition timed for this pool: time them with ConnectionPoolInspector.RecordAcquire(poolName, waitMs).",
+            ["message"] = message,
             ["provider"] = pool.Provider,
             ["instrumentation"] = measured ? "RecordAcquire" : snapshot != null ? "snapshot" : null,
         };
@@ -175,7 +184,7 @@ public static class ConnectionPoolInspector
     {
         List<(string Id, DateTimeOffset Since)> held;
         lock (pool.Checkouts) held = pool.Checkouts.Select(c => (c.Key, c.Value)).ToList();
-        var snapshot = SafeSnapshot(pool);
+        var (snapshot, snapshotDisposed) = SafeSnapshot(pool);
 
         var issues = new List<Issue>();
         var longHeld = held.Where(h => (now - h.Since).TotalSeconds >= thresholdSeconds)
@@ -211,15 +220,18 @@ public static class ConnectionPoolInspector
                 ["waiting"] = snapshot.Waiting, ["max"] = snapshot.Max,
             },
             ["provider"] = pool.Provider,
-            ["note"] = "Hold times are known only for checkouts recorded with ConnectionPoolInspector.RecordCheckout and RecordReturn; driver counters come from the snapshot given to RegisterPool.",
+            ["note"] = snapshotDisposed
+                ? "Pool snapshot target is unavailable (disposed); driver counters could not be read. Hold times reflect recorded checkouts only."
+                : "Hold times are known only for checkouts recorded with ConnectionPoolInspector.RecordCheckout and RecordReturn; driver counters come from the snapshot given to RegisterPool.",
         };
     }
 
-    private static ConnectionPoolSnapshot? SafeSnapshot(Pool pool)
+    private static (ConnectionPoolSnapshot? Snapshot, bool Disposed) SafeSnapshot(Pool pool)
     {
-        if (pool.Snapshot == null) return null;
-        try { return pool.Snapshot(); }
-        catch { return null; }
+        if (pool.Snapshot == null) return (null, false);
+        try { return (pool.Snapshot(), false); }
+        catch (ObjectDisposedException) { return (null, true); }
+        catch { return (null, false); }
     }
 
     // Nearest-rank percentile of a sorted-able sample list.

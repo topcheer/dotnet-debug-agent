@@ -19,6 +19,7 @@ namespace DebugAgent.Tests;
 // 15s ": ping" SSE heartbeat + write-failure cancellation, engine checkpoints without
 // interrupting in-flight tools/model calls, paired history with {"error": "cancelled by user"},
 // and unchanged behavior for library callers passing no CancellationToken.
+[Collection("MutatingFlag")]
 public class M7StopGenerationTests
 {
     private const string CancelledJson = "{\"error\": \"cancelled by user\"}";

@@ -11,9 +11,11 @@ namespace DebugAgent.Tests;
 
 // M8 contract `get_log_buffer`, kept under this port's name `get_recent_logs`: the common keys and
 // parameters are added, `category` stays in every entry.
-[Collection("ContractTools")]
-public class M8RecentLogsTests
+[Collection("MutatingFlag")]
+public class M8RecentLogsTests : IDisposable
 {
+    public M8RecentLogsTests() => AgentContext.ResetForTests();
+    public void Dispose() => AgentContext.ResetForTests();
     private static readonly string[] Common = { "total", "returned", "entries", "filters" };
 
     [Fact]

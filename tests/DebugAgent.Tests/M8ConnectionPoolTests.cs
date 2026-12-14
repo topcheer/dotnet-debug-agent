@@ -7,10 +7,11 @@ namespace DebugAgent.Tests;
 // M8 contracts `detect_pool_leaks` and `get_pool_wait_stats`. ADO.NET exposes no pool counters, so the
 // host registers its pools (optionally with a snapshot) and times acquisitions and checkouts through the
 // inspector; with nothing registered both tools say so with every common key.
-[Collection("ContractTools")]
-public class M8ConnectionPoolTests
+[Collection("MutatingFlag")]
+public class M8ConnectionPoolTests : IDisposable
 {
     public M8ConnectionPoolTests() => ConnectionPoolInspector.ResetForTests();
+    public void Dispose() => ConnectionPoolInspector.ResetForTests();
 
     [Fact]
     public void get_pool_wait_stats_with_nothing_registered_returns_every_common_key()

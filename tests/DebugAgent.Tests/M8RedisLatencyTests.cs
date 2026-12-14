@@ -7,10 +7,11 @@ namespace DebugAgent.Tests;
 
 // M8 contract `get_redis_latency`: PING latency per registered Redis client (IRedisPingClient), with a
 // 10 s budget for the measurement and 2 s per PING; nothing registered -> every common key plus a message.
-[Collection("ContractTools")]
-public class M8RedisLatencyTests
+[Collection("MutatingFlag")]
+public class M8RedisLatencyTests : IDisposable
 {
-    public M8RedisLatencyTests() => RedisInspector.ResetForTests();
+    public M8RedisLatencyTests() { AgentContext.ResetForTests(); RedisInspector.ResetForTests(); }
+    public void Dispose() { RedisInspector.ResetForTests(); AgentContext.ResetForTests(); }
 
     private sealed class FakeClient(Func<CancellationToken, Task<TimeSpan>> ping) : IRedisPingClient
     {

@@ -100,18 +100,26 @@ public static class HealthCheckInspector
 
     // ── get_health_detail (M8 contract) ────────────────────────────────────────────
 
-    private static List<(string Name, string FailureStatus, List<string> Tags)> Registrations()
+    private static (List<(string Name, string FailureStatus, List<string> Tags)> Items, bool Disposed) Registrations()
     {
         var services = AgentContext.Services;
-        if (services == null) return new List<(string, string, List<string>)>();
-        var options = services.GetService<IOptions<HealthCheckServiceOptions>>()?.Value.Registrations;
-        var registrations = options != null && options.Count > 0
-            ? options
-            : services.GetServices<HealthCheckRegistration>().ToList();
-        return registrations
-            .Select(r => (r.Name, r.FailureStatus.ToString(), r.Tags.ToList()))
-            .OrderBy(r => r.Name, StringComparer.Ordinal)
-            .ToList();
+        if (services == null) return (new List<(string, string, List<string>)>(), false);
+        try
+        {
+            var options = services.GetService<IOptions<HealthCheckServiceOptions>>()?.Value.Registrations;
+            var registrations = options != null && options.Count > 0
+                ? options
+                : services.GetServices<HealthCheckRegistration>().ToList();
+            var items = registrations
+                .Select(r => (r.Name, r.FailureStatus.ToString(), r.Tags.ToList()))
+                .OrderBy(r => r.Name, StringComparer.Ordinal)
+                .ToList();
+            return (items, false);
+        }
+        catch (ObjectDisposedException)
+        {
+            return (new List<(string, string, List<string>)>(), true);
+        }
     }
 
     private static string Rfc3339(DateTimeOffset value) => value.ToString("yyyy-MM-dd'T'HH:mm:ss.fffzzz");
@@ -119,7 +127,7 @@ public static class HealthCheckInspector
     [DebugTool("get_health_detail", "Run one registered health check by name and return its status (UP, DEGRADED or DOWN), duration and data (10 s limit)")]
     public static async Task<object> GetHealthDetail([ToolParam("Name of the health check to run")] string component_name)
     {
-        var registrations = Registrations();
+        var (registrations, providerDisposed) = Registrations();
         var registration = registrations.FirstOrDefault(r => r.Name == component_name);
         var dotnet = new Dictionary<string, object?>
         {
@@ -130,7 +138,7 @@ public static class HealthCheckInspector
             ["registered_checks"] = registrations.Select(r => r.Name).ToList(),
         };
 
-        Dictionary<string, object?> Answer(string? status, double? latencyMs, object? details, string? error, string? timestamp) =>
+        Dictionary<string, object?> Answer(string? status, double? latencyMs, object? details, string? error, string? timestamp, string? message = null) =>
             new()
             {
                 ["name"] = status == null && error != null && error.StartsWith("No health check", StringComparison.Ordinal) ? null : (status == null ? null : component_name),
@@ -141,17 +149,24 @@ public static class HealthCheckInspector
                     ? registrations.Select(r => r.Name).ToList()
                     : null,
                 ["error"] = error,
+                ["message"] = message,
                 ["timestamp"] = timestamp,
                 ["dotnet"] = dotnet,
             };
+
+        if (providerDisposed)
+            return Answer(null, null, null, null, null, "Health check service is unavailable (host service provider disposed).");
 
         var services = AgentContext.Services;
         if (services == null)
             return Answer(null, null, null, "Service provider not available", null);
 
-        var healthService = services.GetService<HealthCheckService>();
-        if (healthService == null)
+        if (!AgentContext.TryGetService<HealthCheckService>(out var healthService, out var healthDisposed))
+        {
+            if (healthDisposed)
+                return Answer(null, null, null, null, null, "Health check service is unavailable (host service provider disposed).");
             return Answer(null, null, null, "HealthCheckService not registered. Add: builder.Services.AddHealthChecks()", null);
+        }
 
         if (registration == default)
             return Answer(null, null, null, $"No health check registered for '{component_name}'", null);
@@ -160,7 +175,15 @@ public static class HealthCheckInspector
         using var timeoutCts = new CancellationTokenSource(timeout);
         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ToolExecutionContext.CurrentToken, timeoutCts.Token);
         var ranAt = DateTimeOffset.UtcNow;
-        var checkTask = healthService.CheckHealthAsync(predicate => predicate.Name == component_name, linkedCts.Token);
+        Task<HealthReport> checkTask;
+        try
+        {
+            checkTask = healthService!.CheckHealthAsync(predicate => predicate.Name == component_name, linkedCts.Token);
+        }
+        catch (ObjectDisposedException)
+        {
+            return Answer(null, null, null, null, null, "Health check service is unavailable (host service provider disposed).");
+        }
         var delayTask = Task.Delay(Timeout.InfiniteTimeSpan, linkedCts.Token);
         var completed = await Task.WhenAny(checkTask, delayTask).ConfigureAwait(false);
         if (completed != checkTask)
@@ -175,6 +198,10 @@ public static class HealthCheckInspector
         try
         {
             report = await checkTask.ConfigureAwait(false);
+        }
+        catch (ObjectDisposedException)
+        {
+            return Answer(null, null, null, null, null, "Health check service is unavailable (host service provider disposed).");
         }
         catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested)
         {

@@ -6,7 +6,7 @@ using Xunit;
 
 namespace DebugAgent.Tests;
 
-[Collection("ContractTools")]
+[Collection("MutatingFlag")]
 public class M8CpuProfileTests
 {
     private static readonly string[] StartCommonKeys =

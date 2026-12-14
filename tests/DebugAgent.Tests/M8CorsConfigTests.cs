@@ -11,9 +11,11 @@ namespace DebugAgent.Tests;
 
 // M8 contract `get_cors_config`: the common keys are added to the existing `default_policy_name` and
 // `default_policy`; without a host the tool still answers every common key.
-[Collection("ContractTools")]
-public class M8CorsConfigTests
+[Collection("MutatingFlag")]
+public class M8CorsConfigTests : IDisposable
 {
+    public M8CorsConfigTests() => AgentContext.ResetForTests();
+    public void Dispose() => AgentContext.ResetForTests();
     private static readonly string[] Common = { "detected", "source", "origins", "allow_all_origins", "methods", "headers", "expose_headers", "allow_credentials", "max_age", "message" };
 
     [Fact]

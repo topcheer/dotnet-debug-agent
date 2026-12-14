@@ -11,10 +11,11 @@ namespace DebugAgent.Tests;
 
 // M8 contract `get_active_sessions`. ASP.NET Core's ISession is per-request and the built-in stores cannot
 // enumerate sessions, so the host registers a session store view; session IDs are reported as an 8-character hash.
-[Collection("ContractTools")]
-public class M8ActiveSessionsTests
+[Collection("MutatingFlag")]
+public class M8ActiveSessionsTests : IDisposable
 {
-    public M8ActiveSessionsTests() => SessionInspector.ResetForTests();
+    public M8ActiveSessionsTests() { AgentContext.ResetForTests(); SessionInspector.ResetForTests(); }
+    public void Dispose() { SessionInspector.ResetForTests(); AgentContext.ResetForTests(); }
 
     private sealed class FakeStore(IReadOnlyList<ActiveSession>? sessions, int? count = null) : ISessionStoreInspector
     {

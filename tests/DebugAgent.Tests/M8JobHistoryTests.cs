@@ -6,10 +6,11 @@ namespace DebugAgent.Tests;
 
 // M8 contract `get_job_history`. IHostedService keeps no execution record, so the host registers its jobs
 // and records each run; with nothing recorded the tool says so with every common key.
-[Collection("ContractTools")]
-public class M8JobHistoryTests
+[Collection("MutatingFlag")]
+public class M8JobHistoryTests : IDisposable
 {
-    public M8JobHistoryTests() => BackgroundServiceInspector.ResetForTests();
+    public M8JobHistoryTests() { AgentContext.ResetForTests(); BackgroundServiceInspector.ResetForTests(); }
+    public void Dispose() { BackgroundServiceInspector.ResetForTests(); AgentContext.ResetForTests(); }
 
     [Fact]
     public void get_job_history_with_nothing_recorded_returns_every_common_key()

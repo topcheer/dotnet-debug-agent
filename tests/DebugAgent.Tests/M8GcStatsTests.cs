@@ -6,7 +6,7 @@ namespace DebugAgent.Tests;
 
 // M8 contract `get_gc_stats` (docs/design/m8-rules.md): every common key with default arguments,
 // the .NET platform keys under `dotnet`, and numbers that agree with the runtime.
-[Collection("ContractTools")]
+[Collection("MutatingFlag")]
 public class M8GcStatsTests
 {
     private static readonly string[] Common = { "collection_count", "generation_counts", "pause_total_ms", "heap_size_bytes", "last_gc", "error" };

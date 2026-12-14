@@ -7,12 +7,13 @@ namespace DebugAgent.Tests;
 // M8 contract `detect_deadlock`. .NET cannot walk another thread's stack in-process, so the wait graph
 // is built from the locks the host registered and the waits and ownership it recorded; with nothing
 // registered the tool says so instead of inventing a number.
-[Collection("ContractTools")]
-public class M8DetectDeadlockTests
+[Collection("MutatingFlag")]
+public class M8DetectDeadlockTests : IDisposable
 {
     private static readonly string[] Common = { "deadlock_detected", "detection", "blocked_thread_count", "deadlocked_threads", "waiting_threads", "cycle_count", "risk_level", "recommendation" };
 
     public M8DetectDeadlockTests() => LockInspector.ResetForTests();
+    public void Dispose() => LockInspector.ResetForTests();
 
     [Fact]
     public void detect_deadlock_with_nothing_registered_answers_unavailable_with_every_common_key()

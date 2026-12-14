@@ -396,12 +396,15 @@ public static class RedisInspector
 
         var results = new List<Dictionary<string, object?>>();
         var budget = Stopwatch.StartNew();
+        var anyDisposed = false;
         foreach (var (name, client, clientEndpoint) in clients)
         {
             var latencies = new List<double>(count);
             var failed = 0;
             string? error = null;
+            string? clientMessage = null;
             var budgetExceeded = false;
+            var clientDisposed = false;
             for (var i = 0; i < count; i++)
             {
                 if (budget.Elapsed > LatencyBudget)
@@ -417,6 +420,20 @@ public static class RedisInspector
                 {
                     await client.PingAsync(timeout.Token).ConfigureAwait(false);
                     latencies.Add(Math.Round(Stopwatch.GetElapsedTime(started).TotalMilliseconds, 3));
+                }
+                catch (ObjectDisposedException)
+                {
+                    clientDisposed = true;
+                    anyDisposed = true;
+                    clientMessage = "Registered Redis client is unavailable (disposed); re-register an active client or unregister the disposed one.";
+                    break;
+                }
+                catch (TargetInvocationException tie) when (tie.InnerException is ObjectDisposedException)
+                {
+                    clientDisposed = true;
+                    anyDisposed = true;
+                    clientMessage = "Registered Redis client is unavailable (disposed); re-register an active client or unregister the disposed one.";
+                    break;
                 }
                 catch (OperationCanceledException) when (!ToolExecutionContext.CurrentToken.IsCancellationRequested)
                 {
@@ -439,19 +456,28 @@ public static class RedisInspector
                 ["min_ms"] = latencies.Count > 0 ? latencies.Min() : null,
                 ["avg_ms"] = latencies.Count > 0 ? Math.Round(latencies.Average(), 3) : null,
                 ["max_ms"] = latencies.Count > 0 ? latencies.Max() : null,
-                ["error"] = error,
+                ["error"] = clientDisposed ? null : error,
+                ["message"] = clientMessage,
                 ["budget_exceeded"] = budgetExceeded,
                 ["endpoint"] = clientEndpoint,
             });
+        }
+
+        string? topMessage = null;
+        if (clients.Count == 0)
+        {
+            topMessage = "No Redis client to measure: register one with RedisInspector.RegisterRedisClient(name, client) (IRedisPingClient.PingAsync), or register IConnectionMultiplexer in DI.";
+        }
+        else if (anyDisposed)
+        {
+            topMessage = "One or more registered Redis clients are unavailable (disposed).";
         }
 
         return new Dictionary<string, object?>
         {
             ["client_count"] = clients.Count,
             ["clients"] = results,
-            ["message"] = clients.Count == 0
-                ? "No Redis client to measure: register one with RedisInspector.RegisterRedisClient(name, client) (IRedisPingClient.PingAsync), or register IConnectionMultiplexer in DI."
-                : null,
+            ["message"] = topMessage,
             ["dotnet"] = new Dictionary<string, object?>
             {
                 ["endpoint"] = endpoint is null ? null : SecretMasker.MaskConnectionString(endpoint),

@@ -28,16 +28,17 @@ public static class LoggingInspector
             ["limit"] = clampedLimit,
         };
 
-        var provider = AgentContext.Services?.GetService<InMemoryLoggerProvider>();
-        if (provider == null)
+        if (!AgentContext.TryGetService<InMemoryLoggerProvider>(out var provider, out var providerDisposed))
             return new Dictionary<string, object?>
             {
                 ["total"] = 0,
                 ["returned"] = 0,
                 ["entries"] = new List<object>(),
                 ["filters"] = filters,
-                ["message"] = "InMemoryLoggerProvider not registered: add the agent with builder.Services.AddDebugAgent() so its logger provider captures the application's logs.",
-                ["error"] = "InMemoryLoggerProvider not registered",
+                ["message"] = providerDisposed
+                    ? "InMemoryLoggerProvider is unavailable (host service provider disposed)."
+                    : "InMemoryLoggerProvider not registered: add the agent with builder.Services.AddDebugAgent() so its logger provider captures the application's logs.",
+                ["error"] = providerDisposed ? null : "InMemoryLoggerProvider not registered",
             };
 
         var entries = provider.GetEntries();

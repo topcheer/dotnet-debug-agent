@@ -178,10 +178,13 @@ public static class SecurityInspector
             return fromHost;
 
         // The agent's own policy: the middleware sends these headers on every agent route.
-        var cfg = services.GetService<AgentConfig>();
-        if (cfg == null)
+        if (!AgentContext.TryGetService<AgentConfig>(out var cfg, out var cfgDisposed))
+        {
             return CorsAnswer(false, null, null, null, null, null, null, null, null,
-                "No CORS policy found: the host has none (AddCors) and the agent's own configuration is not registered.");
+                cfgDisposed
+                    ? "Host service provider is unavailable (disposed); CORS policy cannot be read."
+                    : "No CORS policy found: the host has none (AddCors) and the agent's own configuration is not registered.");
+        }
 
         var origin = string.IsNullOrEmpty(cfg.CorsOrigin) ? "*" : cfg.CorsOrigin;
         var sameOriginOnly = origin == "*" && !string.IsNullOrEmpty(cfg.ApiKey);
