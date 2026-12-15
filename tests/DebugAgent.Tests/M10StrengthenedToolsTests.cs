@@ -284,7 +284,7 @@ public class M10StrengthenedToolsTests
         var quoted = Assert.Single(patterns, p => p.GetProperty("pattern").GetString() == "Connection {str} timed out after {n} seconds");
         Assert.Equal(1, quoted.GetProperty("count").GetInt32());
         // A different exception type is a different pattern even with the same words.
-        Assert.Single(patterns.Where(p => p.GetProperty("type").GetString() == "KeyNotFoundException"));
+        Assert.Single(patterns, p => p.GetProperty("type").GetString() == "KeyNotFoundException");
         Assert.True(patterns[0].GetProperty("count").GetInt32() >= patterns[^1].GetProperty("count").GetInt32());
         Assert.Contains("first_last_seen_from", result.GetProperty("dotnet").EnumerateObject().Select(p => p.Name));
     }
