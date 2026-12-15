@@ -122,6 +122,94 @@ public static class ConnectionPoolInspector
     private static string RegistrationHint(string what) =>
         $"No connection pool registered: register one with ConnectionPoolInspector.RegisterPool(name, provider, snapshot) and {what}.";
 
+    // ── get_pool_details ────────────────────────────────────────────────────────────────
+    //
+    // The other ports read pool size, in-use, idle and waiting counters from the driver. ADO.NET has no
+    // such API, so a pool answers these from the snapshot its registration provides (Npgsql, SqlClient and
+    // MySQL expose their counters through provider-specific types the host knows) and from the acquisitions
+    // timed through RecordAcquire; a pool without either says so instead of inventing numbers.
+
+    [DebugTool("get_pool_details",
+        "Size, in use, idle and waiting connections per registered pool (from the driver snapshot the host registered), with wait count, total and average wait "
+        + "and timeouts from RecordAcquire; utilization and idle percentages against the maximum. ADO.NET has no pool counters: pools are registered with ConnectionPoolInspector.")]
+    public static object GetPoolDetails([ToolParam("Only this pool; omitted: every registered pool", Required = false)] string? pool_name = null)
+    {
+        var pools = Pools
+            .Where(p => string.IsNullOrEmpty(pool_name) || p.Key == pool_name)
+            .OrderBy(p => p.Key, StringComparer.Ordinal)
+            .Select(p => DetailEntry(p.Key, p.Value))
+            .ToList();
+
+        var unknownName = !string.IsNullOrEmpty(pool_name) && pools.Count == 0 && !Pools.IsEmpty;
+        return new Dictionary<string, object?>
+        {
+            ["count"] = pools.Count,
+            ["pools"] = pools,
+            ["message"] = pools.Count == 0 ? RegistrationHint("pass a snapshot for the driver's counters and time acquisitions with RecordAcquire(poolName, waitMs)") : null,
+            ["error"] = unknownName ? $"No pool named '{pool_name}'" : null,
+            ["available"] = unknownName ? Pools.Keys.OrderBy(k => k, StringComparer.Ordinal).ToList() : null,
+            ["dotnet"] = new Dictionary<string, object?>
+            {
+                ["registered_pool_count"] = Pools.Count,
+                ["pools_with_snapshot"] = pools.Count(p => (bool)((Dictionary<string, object?>)p)["has_snapshot"]!),
+                ["pools_with_timed_acquisitions"] = pools.Count(p => (bool)((Dictionary<string, object?>)p)["has_timed_acquisitions"]!),
+                ["note"] = "ADO.NET exposes no pool counters of its own: size, in use, idle and waiting come from the snapshot the host registered with RegisterPool(name, provider, snapshot); "
+                    + "wait figures come from RecordAcquire. max_idle_closed and max_lifetime_closed are null: no ADO.NET provider reports them through a common API.",
+            },
+        };
+    }
+
+    private static object DetailEntry(string name, Pool pool)
+    {
+        List<double> samples;
+        int timedOut;
+        int checkouts;
+        bool checkoutsRecorded;
+        lock (pool.Samples) { samples = pool.Samples.ToList(); timedOut = pool.TimedOut; }
+        lock (pool.Checkouts) { checkouts = pool.Checkouts.Count; checkoutsRecorded = pool.CheckoutsRecorded; }
+        var (snapshot, snapshotDisposed) = SafeSnapshot(pool);
+
+        int? max = snapshot?.Max;
+        int? open = snapshot?.Total;
+        int? inUse = snapshot?.Active ?? (checkoutsRecorded ? checkouts : null);
+        int? idle = snapshot?.Idle;
+        int? waiting = snapshot?.Waiting;
+        var measured = samples.Count > 0;
+        string? message = null;
+        if (snapshotDisposed)
+            message = "Pool snapshot target is unavailable (disposed); driver counters could not be read.";
+        else if (snapshot == null && !measured)
+            message = "No driver snapshot and no timed acquisition for this pool: pass a snapshot to RegisterPool and time acquisitions with RecordAcquire.";
+
+        return new Dictionary<string, object?>
+        {
+            ["name"] = name,
+            ["provider"] = pool.Provider,
+            ["max_open_connections"] = max,
+            ["open_connections"] = open,
+            // Without a snapshot, the connections timed out of the pool and not yet returned are the in-use count.
+            ["in_use"] = inUse,
+            ["in_use_source"] = snapshot?.Active != null ? "snapshot" : (checkoutsRecorded ? "RecordCheckout" : null),
+            ["idle"] = idle,
+            ["waiting"] = waiting,
+            ["wait_count"] = snapshot?.WaitCount ?? (measured || timedOut > 0 ? samples.Count + timedOut : null),
+            ["wait_duration_ms"] = measured ? Math.Round(samples.Sum(), 2) : null,
+            ["avg_wait_ms"] = measured ? Math.Round(samples.Average(), 2) : null,
+            ["p95_wait_ms"] = samples.Count >= 20 ? Math.Round(Percentile(samples, 95), 2) : null,
+            ["max_wait_ms"] = measured ? Math.Round(samples.Max(), 2) : null,
+            ["timeout_count"] = snapshot?.TimeoutCount ?? (measured || timedOut > 0 ? timedOut : null),
+            ["max_idle_closed"] = null,
+            ["max_lifetime_closed"] = null,
+            ["utilization_pct"] = max is > 0 && inUse != null ? Math.Round(100.0 * inUse.Value / max.Value, 1) : null,
+            ["idle_pct"] = max is > 0 && idle != null ? Math.Round(100.0 * idle.Value / max.Value, 1) : null,
+            ["sample_count"] = samples.Count,
+            ["checkouts_in_use"] = checkoutsRecorded ? checkouts : null,
+            ["has_snapshot"] = snapshot != null,
+            ["has_timed_acquisitions"] = measured,
+            ["message"] = message,
+        };
+    }
+
     private static object WaitEntry(string name, Pool pool)
     {
         List<double> samples;

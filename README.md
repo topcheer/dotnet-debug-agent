@@ -3,8 +3,8 @@
 An AI-powered runtime debugging agent that embeds directly into your ASP.NET Core application. Add one package reference, configure an LLM key, and chat with your live app at `/agent` to inspect DI services, configuration, health checks, logs, EF Core, cache, endpoints, memory, GC, and much more.
 
 [![NuGet](https://img.shields.io/nuget/v/DebugAgent.svg)](https://www.nuget.org/packages/DebugAgent/)
-![Tools](https://img.shields.io/badge/tools-90-blue)
-![Inspectors](https://img.shields.io/badge/inspectors-31-green)
+![Tools](https://img.shields.io/badge/tools-99-blue)
+![Inspectors](https://img.shields.io/badge/inspectors-33-green)
 ![.NET](https://img.shields.io/badge/.NET-8.0%2B-512BD4)
 ![NuGet](https://img.shields.io/badge/NuGet-DebugAgent-004880)
 
@@ -102,9 +102,9 @@ The LLM settings from step 3 are read from environment variables by the one-line
 `DebugAgent:Llm`), register with the configuration: `builder.Services.AddDebugAgent(builder.Configuration)` -
 environment variables still override the file values.
 
-## Inspectors & Tools (90 tools across 31 inspectors)
+## Inspectors & Tools (99 tools across 33 inspectors)
 
-**87 read-only tools** are offered to the model; the 3 mutating ones (`trigger_gc`, `set_log_level`,
+**96 read-only tools** are offered to the model; the 3 mutating ones (`trigger_gc`, `set_log_level`,
 `clear_cache`) are hidden and refused until `DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true`.
 
 ### DI Container (ServiceCollectionInspector)
@@ -125,6 +125,7 @@ Inspect `Microsoft.Extensions.Configuration` — the unified config system (apps
 | Tool | Description |
 |------|-------------|
 | `get_configuration_sources` | List all configuration providers (JSON, env, CLI, etc.) |
+| `get_config_sources` | Where every configuration key's value comes from: per key the winning source (`env`, `file`, `override`, `default`, `unknown`), from the stack of providers — the last provider that has a key wins; keys the application set itself are listed before environment variables, at most 300 per configuration (totals in `dotnet.configurations`). Every `IConfiguration` of the host is reported; a configuration built outside the service provider is added with `ConfigurationInspector.RegisterConfiguration(name, IConfiguration)` |
 | `get_configuration_keys` | List all config keys and values (secrets automatically masked) |
 | `get_configuration_value` | Get a specific key's value and which provider it comes from |
 
@@ -135,6 +136,7 @@ Inspect ASP.NET Core endpoint routing — all registered routes from controllers
 | Tool | Description |
 |------|-------------|
 | `get_endpoints` | List all registered HTTP endpoints (path, method, display name) |
+| `get_routes` | Every route the application registered in one list: `path` (the pattern as written, `/users/{id}`), `methods` (upper case, empty for any method), `name` (endpoint or route name, `controller.action`, or the handler method of a named method; null for a lambda), `framework: aspnetcore` |
 | `get_endpoint_detail` | Get metadata for endpoints matching a path pattern |
 
 ### Health Checks (HealthCheckInspector)
@@ -168,6 +170,7 @@ Inspect Entity Framework Core `DbContext` registrations, entities, providers, an
 | `get_db_contexts` | List all registered DbContext types |
 | `get_db_context_info` | Get entity types, provider, and connection for a DbContext |
 | `get_db_migrations` | List applied and pending migrations for all DbContexts |
+| `get_migration_history` | Applied migrations per DbContext in EF's order (`history` entries with `version`); `applied_at`, `duration` and `current` are null because EF Core's `__EFMigrationsHistory` stores migration IDs only — the `dotnet.note` says so |
 | `get_db_connection_stats` | Get connection state, provider, and database info |
 
 ### Connection Pools (ConnectionPoolInspector)
@@ -178,6 +181,7 @@ ADO.NET exposes no pool counters, so the host registers its pools with `Connecti
 |------|-------------|
 | `detect_pool_leaks` | Heuristic leak check of each registered pool: connections held longer than `threshold_seconds` (default 30), a pool at capacity with requests waiting, no idle connections |
 | `get_pool_wait_stats` | How long requests waited for a connection from each registered pool: samples, average, P95, maximum, timeouts, requests waiting |
+| `get_pool_details` | Size, in use, idle and waiting connections per registered pool from the driver snapshot, with wait count, total/average/P95 wait, timeouts, `utilization_pct` and `idle_pct`; without a snapshot `in_use` is the checkouts not yet returned; `max_idle_closed` and `max_lifetime_closed` are null (no ADO.NET provider reports them through a common API) |
 
 ### Memory Cache (CacheInspector)
 
@@ -192,13 +196,30 @@ Inspect `IMemoryCache` contents via reflection.
 
 ### Background Services (BackgroundServiceInspector)
 
-Inspect `IHostedService` / `BackgroundService` implementations.
+Inspect `IHostedService` / `BackgroundService` implementations. `IHostedService` carries no schedule, so a job that runs on a timer is named with `BackgroundServiceInspector.RegisterScheduledJob(name, schedule, nextRun)` — `schedule` as the host writes it (a cron expression, `every 60 s`, a Quartz trigger name) and `nextRun` an optional function asking the scheduler for the next run (for example `() => trigger.GetNextFireTimeUtc()`); its runs are recorded with `RecordJobExecution`.
 
 | Tool | Description |
 |------|-------------|
 | `get_hosted_services` | List all registered hosted services |
+| `get_scheduled_jobs` | The jobs registered with `RegisterScheduledJob`: schedule, next run (from the scheduler when the registration can ask it, else null with a note), last run, last status and error, last duration, run counts; without a registered job it says so and lists the hosted services that have no schedule |
 | `get_background_service_detail` | Get fields, properties, and inheritance chain for a service |
 | `get_job_history` | Recent runs of the jobs the host named with `BackgroundServiceInspector.RegisterJob` and recorded with `RecordJobExecution`: start, duration, success, error; totals count every run, the history keeps the newest 500 (`IHostedService` has no execution record of its own) |
+
+### System (SystemInfoInspector)
+
+Host, operating system, CPU, memory and load average in one answer — the figures the BCL does not expose are read from procfs (Linux), `sysctl`/`getloadavg` (macOS) and `GlobalMemoryStatusEx` (Windows), and are null where the platform has none.
+
+| Tool | Description |
+|------|-------------|
+| `get_system_info` | `hostname`, `os`, `arch`, `cpu_count`, `cpu_model`, `total_memory_gb`, `free_memory_gb` (null on macOS: the BCL exposes no free-memory figure), `load_average` (1/5/15 minutes; null on Windows), `system_uptime`, `process_uptime_seconds`; `dotnet.note` lists every figure that is null and why. Process, runtime and disk details stay in `get_process_info`, `get_runtime_info`, `get_disk_usage` |
+
+### Threads (ThreadSummaryInspector)
+
+The OS threads of the process through `System.Diagnostics.ProcessThread` (the BCL enumerates no managed threads).
+
+| Tool | Description |
+|------|-------------|
+| `get_thread_summary` | `total_threads`, `thread_states` (count per state: Running, Wait, Ready, ...), up to 100 `threads` with `id`, `state`, `wait_reason`, `start_time`, `threads_truncated`; `name` and `daemon` are null (OS threads carry no managed name or background flag) and `peak_threads` is null (the runtime keeps no peak); thread-pool figures are in `get_threadpool_stats` |
 
 ### .NET Runtime (RuntimeInspector)
 
@@ -274,6 +295,7 @@ Track and analyze recent application errors and exception statistics.
 |------|-------------|
 | `get_recent_errors` | Get recent unhandled exceptions and error-level events |
 | `get_error_stats` | Aggregate error statistics (count by type, frequency, trends) |
+| `get_error_patterns` | Errors captured with `ErrorTracker.RecordError` grouped by message pattern (ids, numbers, quoted values and paths replaced by `{guid}`, `{hex}`, `{str}`, `{path}`, `{n}`): per pattern the count, first and last occurrence, an example, the request paths and a sample stack; covers the newest 50 captured errors |
 
 ### Locks & Concurrency (LockInspector)
 
@@ -314,6 +336,7 @@ Inspect system-level metrics, custom counters, and event counters.
 | `get_system_metrics` | Get system-level metrics (CPU, memory, GC, throughput) |
 | `get_custom_counters` | List all custom performance counters registered in the app |
 | `get_event_counters` | Get EventCounters data (runtime and custom event sources) |
+| `get_metric_value` | Current value of one metric by name (case-insensitive), searched in the flight recorder (`rss_bytes`, `thread_count`, ...), `System.Diagnostics.Metrics` instruments and EventCounters: `matches` with `source`, `type`, `unit`, `value`; when nothing matches, `available_metrics` lists every name seen |
 
 ### Metric History (MetricHistoryInspector)
 

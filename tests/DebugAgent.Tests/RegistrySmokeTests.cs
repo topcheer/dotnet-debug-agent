@@ -19,10 +19,10 @@ namespace DebugAgent.Tests;
 [Collection("MutatingFlag")]
 public class RegistrySmokeTests
 {
-    // The read-only tools offered today: 87 (the 3 mutating tools are gated). Exact, not a floor with slack:
+    // The read-only tools offered today: 96 (the 3 mutating tools are gated). Exact, not a floor with slack:
     // three inspectors register a single tool, so a slack of a few would not notice one of them going missing.
     // Change it together with the README counts and NetworkConfigTests.
-    private const int OfferedTools = 87;
+    private const int OfferedTools = 96;
 
     // Exception-style text that must never reach the model in an `error` value. Plain
     // validation and dependency messages ("x is required", "Service provider not available",

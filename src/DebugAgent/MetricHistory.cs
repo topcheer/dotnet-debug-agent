@@ -335,6 +335,25 @@ public static class MetricHistory
         return null;
     }
 
+    /// <summary>Every sampled metric: name, kind, unit and description, in the order they are defined.</summary>
+    internal static IReadOnlyList<(string Name, string Kind, string Unit, string Description)> Definitions() =>
+        Defs.Select(d => (d.Name, d.Kind, d.Unit, d.Desc)).ToList();
+
+    /// <summary>
+    /// The current value of the sampled metric <paramref name="name"/>: the newest sample's value (a
+    /// per-interval metric gives its last complete interval), null when there is no sample yet, and null
+    /// altogether when the flight recorder does not sample a metric of that name.
+    /// </summary>
+    internal static (string Kind, string Unit, string Description, double? Value, DateTimeOffset? SampledAt)? CurrentValue(string name)
+    {
+        var def = Defs.FirstOrDefault(d => string.Equals(d.Name, name, StringComparison.OrdinalIgnoreCase));
+        if (def == null) return null;
+        var (samples, _) = Snapshot();
+        if (samples.Length == 0) return (def.Kind, def.Unit, def.Desc, null, null);
+        var i = samples.Length - 1;
+        return (def.Kind, def.Unit, def.Desc, Round4(def.At(i, samples)), DateTimeOffset.FromUnixTimeMilliseconds(samples[i].Ts));
+    }
+
     internal static string MetricNames() => string.Join(", ", Defs.Select(d => d.Name));
 
     private static List<HistoryPoint> SeriesOf(MetricDef def, MetricSample[] samples)

@@ -146,7 +146,11 @@ public static class BackgroundServiceInspector
     /// <summary>Removes a job together with its recorded runs.</summary>
     public static void UnregisterJob(string jobName)
     {
-        lock (JobsGate) Jobs.Remove(jobName);
+        lock (JobsGate)
+        {
+            ScheduledJobs.Remove(jobName);
+            Jobs.Remove(jobName);
+        }
     }
 
     /// <summary>
@@ -172,7 +176,124 @@ public static class BackgroundServiceInspector
 
     internal static void ResetForTests()
     {
-        lock (JobsGate) Jobs.Clear();
+        lock (JobsGate) { Jobs.Clear(); ScheduledJobs.Clear(); }
+    }
+
+    // ── get_scheduled_jobs ──────────────────────────────────────────────────────────────
+    //
+    // IHostedService has no schedule: a BackgroundService that runs every minute does so with its own timer,
+    // and the schedulers that do know (Quartz triggers, Hangfire recurring jobs, PeriodicTimer loops) keep it
+    // in provider-specific objects. The host names a job, says what its schedule is and, when it can, how to
+    // ask for the next run; the runs themselves are recorded with RecordJobExecution as for get_job_history.
+
+    private sealed record ScheduledJob(string Schedule, Func<DateTimeOffset?>? NextRun, DateTimeOffset RegisteredAt);
+
+    private static readonly Dictionary<string, ScheduledJob> ScheduledJobs = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// Registers a scheduled job for <c>get_scheduled_jobs</c>: what its schedule is, as the host writes it
+    /// (a cron expression, "every 60 s", a Quartz trigger name), and optionally how to ask for the next run
+    /// (for example <c>() =&gt; trigger.GetNextFireTimeUtc()</c> for Quartz, <c>null</c> when the scheduler
+    /// cannot say). The job is also registered for <c>get_job_history</c>; record its runs with
+    /// <see cref="RecordJobExecution"/>.
+    /// </summary>
+    public static void RegisterScheduledJob(string jobName, string schedule, Func<DateTimeOffset?>? nextRun = null)
+    {
+        if (string.IsNullOrWhiteSpace(jobName)) return;
+        lock (JobsGate)
+        {
+            Jobs.TryAdd(jobName, new Job());
+            ScheduledJobs[jobName] = new ScheduledJob(schedule ?? "", nextRun, DateTimeOffset.UtcNow);
+        }
+    }
+
+    /// <summary>Removes a scheduled job together with its recorded runs.</summary>
+    public static void UnregisterScheduledJob(string jobName)
+    {
+        lock (JobsGate)
+        {
+            ScheduledJobs.Remove(jobName);
+            Jobs.Remove(jobName);
+        }
+    }
+
+    [DebugTool("get_scheduled_jobs",
+        "The jobs the host registered with BackgroundServiceInspector.RegisterScheduledJob: schedule (as the host writes it), next run (from the scheduler when the registration can ask it), "
+        + "last run, last status, last error and run count from RecordJobExecution. IHostedService carries no schedule; get_hosted_services lists the hosted services.")]
+    public static object GetScheduledJobs()
+    {
+        List<(string Name, ScheduledJob Job, Job Runs)> jobs;
+        lock (JobsGate)
+        {
+            jobs = ScheduledJobs
+                .OrderBy(j => j.Key, StringComparer.Ordinal)
+                .Select(j => (j.Key, j.Value, Jobs.TryGetValue(j.Key, out var runs) ? runs : new Job()))
+                .ToList();
+        }
+
+        var now = DateTimeOffset.UtcNow;
+        var entries = jobs.Select(j =>
+        {
+            DateTimeOffset? nextRun = null;
+            string? nextRunNote = null;
+            if (j.Job.NextRun == null)
+                nextRunNote = "The registration gave no way to ask for the next run (pass nextRun to RegisterScheduledJob, e.g. the Quartz trigger's GetNextFireTimeUtc()).";
+            else
+            {
+                try { nextRun = j.Job.NextRun(); }
+                catch (Exception ex) { nextRunNote = $"Asking the scheduler for the next run failed: {ex.Message}"; }
+            }
+            var last = j.Runs.Runs.Count > 0 ? j.Runs.Runs[^1] : null;
+            return new Dictionary<string, object?>
+            {
+                ["name"] = j.Name,
+                ["schedule"] = j.Job.Schedule,
+                ["next_run"] = nextRun?.ToString("yyyy-MM-dd'T'HH:mm:ss.fffzzz"),
+                ["next_run_in_seconds"] = nextRun == null ? null : Math.Round((nextRun.Value - now).TotalSeconds),
+                ["next_run_note"] = nextRunNote,
+                ["last_run"] = last is null ? null : Rfc3339(last.StartedAt),
+                ["last_status"] = last is null ? null : last.Success ? "success" : "failed",
+                ["last_error"] = last?.Error,
+                ["last_duration_ms"] = last?.DurationMs,
+                ["runs"] = j.Runs.TotalRuns,
+                ["successful"] = j.Runs.Successful,
+                ["failed"] = j.Runs.Failed,
+                ["status"] = last is null ? "never_run" : (last.Success ? "idle" : "failed"),
+                ["registered_at"] = Rfc3339(j.Job.RegisteredAt),
+                ["service_type"] = HostedServiceTypeOf(j.Name),
+            };
+        }).ToList<object>();
+
+        var hostedCount = ServiceDescriptorCache.Descriptors.Count(d => typeof(IHostedService).IsAssignableFrom(d.ServiceType));
+        string? message = null;
+        List<string>? unscheduled = null;
+        if (jobs.Count == 0)
+        {
+            message = hostedCount == 0
+                ? "No scheduled job registered: name one with BackgroundServiceInspector.RegisterScheduledJob(name, schedule, nextRun) and record its runs with RecordJobExecution."
+                : $"No scheduled job registered although {hostedCount} IHostedService are: IHostedService carries no schedule, so name the timed ones with BackgroundServiceInspector.RegisterScheduledJob(name, schedule, nextRun) and record their runs with RecordJobExecution.";
+            unscheduled = ServiceDescriptorCache.Descriptors
+                .Where(d => typeof(IHostedService).IsAssignableFrom(d.ServiceType))
+                .Select(d => (d.ImplementationType ?? d.ServiceType)?.FullName ?? "")
+                .Where(n => n.Length > 0)
+                .OrderBy(n => n, StringComparer.Ordinal)
+                .ToList();
+        }
+
+        return new Dictionary<string, object?>
+        {
+            ["count"] = entries.Count,
+            ["job_count"] = entries.Count,
+            ["jobs"] = entries,
+            ["message"] = message,
+            ["dotnet"] = new Dictionary<string, object?>
+            {
+                ["hosted_service_count"] = hostedCount,
+                ["hosted_services_without_schedule"] = unscheduled,
+                ["now"] = Rfc3339(now),
+                ["schedule_source"] = "BackgroundServiceInspector.RegisterScheduledJob (IHostedService has no schedule of its own)",
+            },
+        };
     }
 
     private static string Rfc3339(DateTimeOffset value) => value.ToString("yyyy-MM-dd'T'HH:mm:ss.fffzzz");

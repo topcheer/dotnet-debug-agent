@@ -288,6 +288,115 @@ public static class EfCoreInspector
         return new { connections = stats };
     }
 
+    // ── get_migration_history ──────────────────────────────────────────────────────────
+    //
+    // The other ports list applied migrations with the time they were applied and how long they took.
+    // EF Core's history table (__EFMigrationsHistory) stores the migration ID alone: no timestamp, no
+    // duration, no "current version" beyond the last ID. Those keys are answered with null and the reason,
+    // never with a number that looks like one.
+
+    internal const string MigrationHistoryLimitation =
+        "EF Core's history table (__EFMigrationsHistory) records only migration IDs: applied_at and duration are not stored, so they are null; current is null because EF has no single version, the last applied ID is the newest one.";
+
+    [DebugTool("get_migration_history",
+        "Applied migrations per DbContext in the order EF Core reports them: history entries with version (the migration ID); applied_at and duration are null because EF Core's history table stores IDs only. "
+        + "Pending migrations and counts are in get_db_migrations.")]
+    public static async Task<object> GetMigrationHistory()
+    {
+        if (AgentContext.Services == null)
+            return BuildMigrationHistory([], efLoaded: false, servicesAvailable: false, disposed: true);
+
+        var dbContextType = GetDbContextType();
+        if (dbContextType == null)
+            return BuildMigrationHistory([], efLoaded: false, servicesAvailable: true, disposed: false);
+
+        var contextTypes = ServiceDescriptorCache.Descriptors
+            .Select(d => d.ServiceType)
+            .Where(t => IsDbContext(t, dbContextType))
+            .Distinct()
+            .ToList();
+
+        if (contextTypes.Count == 0)
+            return BuildMigrationHistory([], efLoaded: true, servicesAvailable: true, disposed: false);
+
+        var contexts = new List<(string Context, List<string> Applied, string? Error)>();
+        using var scope = AgentContext.Services.CreateScope();
+        foreach (var ctxType in contextTypes)
+        {
+            var ctx = scope.ServiceProvider.GetService(ctxType);
+            if (ctx == null) continue;
+            try
+            {
+                var dbFacade = ctxType.GetProperty("Database")?.GetValue(ctx);
+                if (dbFacade == null)
+                {
+                    contexts.Add((ctxType.Name, [], "Database facade not available"));
+                    continue;
+                }
+                using var timeoutCts = new CancellationTokenSource(DbQueryTimeout);
+                using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ToolExecutionContext.CurrentToken, timeoutCts.Token);
+                var applied = await InvokeMigrationListAsync(dbFacade, "GetAppliedMigrationsAsync", linkedCts.Token).ConfigureAwait(false);
+                contexts.Add((ctxType.Name, applied, null));
+            }
+            catch (OperationCanceledException)
+            {
+                contexts.Add((ctxType.Name, [], $"migration query timed out after {(int)Math.Ceiling(DbQueryTimeout.TotalSeconds)}s"));
+            }
+            catch (Exception ex)
+            {
+                contexts.Add((ctxType.Name, [], ex.InnerException?.Message ?? ex.Message));
+            }
+        }
+
+        return BuildMigrationHistory(contexts, efLoaded: true, servicesAvailable: true, disposed: false);
+    }
+
+    internal static Dictionary<string, object?> BuildMigrationHistory(
+        IReadOnlyList<(string Context, List<string> Applied, string? Error)> contexts, bool efLoaded, bool servicesAvailable, bool disposed)
+    {
+        var history = new List<Dictionary<string, object?>>();
+        foreach (var c in contexts)
+            foreach (var id in c.Applied)
+                history.Add(new Dictionary<string, object?>
+                {
+                    ["context"] = c.Context,
+                    ["version"] = id,
+                    ["applied_at"] = null,
+                    ["duration"] = null,
+                });
+
+        string? message = null;
+        if (!servicesAvailable)
+            message = "Service provider not available (no host, or disposed): migration history cannot be read.";
+        else if (!efLoaded)
+            message = "EF Core not loaded: no DbContext type was found in the process.";
+        else if (contexts.Count == 0)
+            message = "No DbContext registered.";
+
+        return new Dictionary<string, object?>
+        {
+            ["configured"] = efLoaded && servicesAvailable && contexts.Count > 0,
+            ["current"] = null,
+            ["count"] = history.Count,
+            ["history"] = history,
+            ["contexts"] = contexts.Select(c => new Dictionary<string, object?>
+            {
+                ["context"] = c.Context,
+                ["applied_count"] = c.Applied.Count,
+                ["last_applied"] = c.Applied.Count > 0 ? c.Applied[^1] : null,
+                ["error"] = c.Error,
+            }).ToList<object>(),
+            ["message"] = message,
+            ["error"] = null,
+            ["dotnet"] = new Dictionary<string, object?>
+            {
+                ["context_count"] = contexts.Count,
+                ["history_table"] = "__EFMigrationsHistory",
+                ["note"] = MigrationHistoryLimitation,
+            },
+        };
+    }
+
     private static bool IsDbContext(Type? type, Type dbContextType)
     {
         if (type == null) return false;
