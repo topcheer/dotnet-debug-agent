@@ -25,6 +25,7 @@ public class M8AllocProfileTests
     [Fact]
     public async Task get_alloc_profile_with_nothing_to_allocate_still_answers_every_common_key()
     {
+        await Task.CompletedTask; // keeps the signature the other allocation tests share
         var sw = Stopwatch.StartNew();
         var result = ContractTool.CallRaw("get_alloc_profile", new() { ["duration_seconds"] = 1 });
         sw.Stop();
@@ -230,6 +231,7 @@ public class M8AllocProfileTests
     [Fact]
     public async Task get_alloc_profile_without_diagnostics_says_how_to_switch_it_on()
     {
+        await Task.CompletedTask; // keeps the signature the other allocation tests share
         var previous = Environment.GetEnvironmentVariable("DOTNET_EnableDiagnostics");
         try
         {

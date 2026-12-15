@@ -130,7 +130,7 @@ public class M10StrengthenedToolsTests
         Assert.Empty(result.GetProperty("history").EnumerateArray());
         // The test process has no EF Core; whether a host is set depends on the other tests, so the message is
         // one of the three honest ones.
-        var message = result.GetProperty("message").GetString();
+        var message = result.GetProperty("message").GetString() ?? "";
         Assert.True(new[] { "EF Core not loaded", "Service provider not available", "No DbContext registered" }.Any(message.Contains), message);
         Assert.Contains("migration IDs", result.GetProperty("dotnet").GetProperty("note").GetString());
     }

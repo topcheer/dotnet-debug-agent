@@ -174,10 +174,10 @@ public class M10ContractPortsTests : IDisposable
     }
 
     [Fact]
-    public void get_routes_for_another_framework_says_that_aspnetcore_is_the_only_one()
+    public async Task get_routes_for_another_framework_says_that_aspnetcore_is_the_only_one()
     {
         Assert.Contains("Service provider not available", ContractTool.Call("get_routes", new() { ["framework"] = "gin" }).GetProperty("message").GetString());
-        using var app = StartHostAsync(configure: null).GetAwaiter().GetResult();
+        await using var app = await StartHostAsync(configure: null);
         try
         {
             var result = ContractTool.Call("get_routes", new() { ["framework"] = "gin" });
@@ -188,7 +188,7 @@ public class M10ContractPortsTests : IDisposable
         }
         finally
         {
-            app.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            await app.StopAsync();
             AgentContext.ResetForTests();
         }
     }
