@@ -3,10 +3,10 @@ using Xunit;
 
 namespace DebugAgent.Tests;
 
-// CI runs this suite on more than one runtime (.NET 8, the oldest the README supports, and the newest SDK).
-// The job names the runtime it expects through DEBUG_AGENT_EXPECT_RUNTIME_MAJOR; the test then fails if the
-// test host was rolled forward to another runtime, which is the only proof that "the suite passed on .NET 8"
-// is about .NET 8 and not about a newer runtime the test app rolled forward to.
+// CI runs this suite on more than one runtime (.NET 8, the oldest the README supports, and the newest runtime
+// on the runner). The job names the runtime it expects through DEBUG_AGENT_EXPECT_RUNTIME_MAJOR; the test
+// then fails if the test host was rolled forward to another runtime, which is the only proof that "the suite
+// passed on .NET 8" is about .NET 8 and not about a newer runtime the test app rolled forward to.
 public class RuntimeVersionTests
 {
     [Fact]

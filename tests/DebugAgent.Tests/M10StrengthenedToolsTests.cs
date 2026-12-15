@@ -272,7 +272,7 @@ public class M10StrengthenedToolsTests
         var patterns = result.GetProperty("patterns").EnumerateArray().ToList();
         Assert.Equal(result.GetProperty("total_patterns").GetInt32(), patterns.Count);
 
-        var orderPattern = patterns.Single(p => p.GetProperty("type").GetString() == "InvalidOperationException" && p.GetProperty("pattern").GetString() == "Order {n} not found");
+        var orderPattern = Assert.Single(patterns, p => p.GetProperty("type").GetString() == "InvalidOperationException" && p.GetProperty("pattern").GetString() == "Order {n} not found");
         ContractTool.AssertKeys(orderPattern, "pattern", "type", "error_name", "signature", "count", "first_seen", "last_seen", "example", "sources", "sample_stack");
         Assert.Equal(2, orderPattern.GetProperty("count").GetInt32());
         Assert.Equal("InvalidOperationException", orderPattern.GetProperty("error_name").GetString());
@@ -281,7 +281,7 @@ public class M10StrengthenedToolsTests
         Assert.True(DateTimeOffset.Parse(orderPattern.GetProperty("first_seen").GetString()!) <= DateTimeOffset.Parse(orderPattern.GetProperty("last_seen").GetString()!));
         Assert.True(DateTimeOffset.Parse(orderPattern.GetProperty("first_seen").GetString()!) >= t0);
 
-        var quoted = patterns.Single(p => p.GetProperty("pattern").GetString() == "Connection {str} timed out after {n} seconds");
+        var quoted = Assert.Single(patterns, p => p.GetProperty("pattern").GetString() == "Connection {str} timed out after {n} seconds");
         Assert.Equal(1, quoted.GetProperty("count").GetInt32());
         // A different exception type is a different pattern even with the same words.
         Assert.Single(patterns.Where(p => p.GetProperty("type").GetString() == "KeyNotFoundException"));

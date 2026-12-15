@@ -2,8 +2,9 @@
 # CI — build and test on every push/PR
 #
 # Two runtime jobs run the same net8.0 test host: one on the .NET 8 runtime (the oldest the README
-# supports, pinned with -p:RollForward=Disable so the host cannot roll forward to a newer runtime) and
-# one on the newest runtime the SDK brings (LatestMajor, the default of the test project). The demo is
+# supports, pinned with -p:RollForward=LatestPatch so the host stays on 8.0.x and cannot roll forward to a
+# newer major; Disable would demand exactly 8.0.0 and fail on any patched runtime) and one on the newest
+# runtime installed on the runner (LatestMajor, the default of the test project). The demo is
 # built too, because a clean checkout that cannot build the demo is a defect the tests alone miss
 # (0.14.0's CS1705 was exactly that).
 # ─────────────────────────────────────────────────────────────────
@@ -23,11 +24,9 @@ jobs:
       matrix:
         include:
           - name: runtime-8
-            test-roll-forward: Disable
-            expect-runtime-major: 8
+            test-roll-forward: LatestPatch
           - name: runtime-latest
             test-roll-forward: LatestMajor
-            expect-runtime-major: 10
     name: ci (${{ matrix.name }})
     steps:
       - uses: actions/checkout@v4
@@ -66,10 +65,17 @@ jobs:
           dotnet build demo/DemoApi.csproj --configuration Release
           test -f demo/bin/Release/net8.0/DemoApi.dll && echo "OK: DemoApi.dll built"
 
-      - name: Test (on the ${{ matrix.name }} runtime)
+      - name: Resolve the runtime the job must run on
+        run: |
+          if [ "${{ matrix.test-roll-forward }}" = "LatestPatch" ]; then
+            echo "DEBUG_AGENT_EXPECT_RUNTIME_MAJOR=8" >> "$GITHUB_ENV"
+          else
+            newest=$(dotnet --list-runtimes | grep 'Microsoft.AspNetCore.App ' | awk '{print $2}' | cut -d. -f1 | sort -n | tail -1)
+            echo "DEBUG_AGENT_EXPECT_RUNTIME_MAJOR=${newest}" >> "$GITHUB_ENV"
+          fi
+
+      - name: Test (on the ${{ matrix.name }} runtime, expected major ${{ env.DEBUG_AGENT_EXPECT_RUNTIME_MAJOR }})
         run: dotnet test tests/DebugAgent.Tests/DebugAgent.Tests.csproj --configuration Release -p:RollForward=${{ matrix.test-roll-forward }}
-        env:
-          DEBUG_AGENT_EXPECT_RUNTIME_MAJOR: ${{ matrix.expect-runtime-major }}
 
       - name: Page behavior tests
         run: sh page-tests/run.sh

@@ -104,6 +104,8 @@ public static class ThreadSummaryInspector
 
     private static string? SafeStartTime(ProcessThread thread)
     {
+        // ProcessThread.StartTime is supported on Linux and Windows only (CA1416); null elsewhere, as observed on macOS.
+        if (!(OperatingSystem.IsLinux() || OperatingSystem.IsWindows())) return null;
         try { return thread.StartTime.ToString("o"); }
         catch { return null; }
     }
