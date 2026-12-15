@@ -198,7 +198,9 @@ public class M10ContractPortsTests : IDisposable
     [Fact]
     public void get_thread_summary_counts_the_os_threads_by_state_and_lists_up_to_100_of_them()
     {
-        var result = ContractTool.Call("get_thread_summary");
+        // The tool's own answer, before the M6 budget: on a busy host the 100 entries exceed the budget and the
+        // formatter trims the array, which is the formatter's contract, not the tool's.
+        var result = ContractTool.CallRaw("get_thread_summary");
 
         ContractTool.AssertKeys(result, "total_threads", "threads", "threads_truncated", "thread_states", "daemon_threads", "peak_threads", "message", "dotnet");
         var total = result.GetProperty("total_threads").GetInt32();
