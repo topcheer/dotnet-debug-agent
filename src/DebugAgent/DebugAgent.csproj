@@ -6,7 +6,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <PackageId>DebugAgent</PackageId>
-    <Version>0.14.1</Version>
+    <Version>0.15.0</Version>
     <Authors>ggcode</Authors>
     <Company>ggcode</Company>
     <Description>AI-powered runtime debugging agent for ASP.NET Core: 96 diagnostic tools across 33 inspectors offered read-only to the model (99 registered; 3 mutating tools hidden by default). Supports .NET 8, 9, and 10.</Description>
