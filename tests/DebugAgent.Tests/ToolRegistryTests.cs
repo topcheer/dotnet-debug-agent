@@ -64,10 +64,12 @@ public class ToolRegistryTests
     [Fact]
     public void ProductionRegistryIsPopulatedByTheEngine()
     {
-        // The engine auto-discovers the built-in inspectors at construction.
+        // The engine auto-discovers the built-in inspectors at construction: 90 tools from 31 inspectors,
+        // the README counts. Exact, not a floor with slack: three inspectors register a single tool, and
+        // NetworkConfigTests / ReadmeDriftTests assert the same numbers, so they move together with the README.
         _ = new DebugEngine(TestHostFactory.HardeningConfig(_ => { }));
 
-        Assert.True(GlobalRegistry.Instance.Names().Count >= 34, "built-in tools were not discovered");
+        Assert.Equal(90, GlobalRegistry.Instance.Names().Count);
     }
 
     private static class ThrowingTools

@@ -19,8 +19,10 @@ namespace DebugAgent.Tests;
 [Collection("MutatingFlag")]
 public class RegistrySmokeTests
 {
-    // The read-only tools offered today (3 mutating tools are gated). Raise it when tools are added.
-    private const int MinOfferedTools = 75;
+    // The read-only tools offered today: 87 (the 3 mutating tools are gated). Exact, not a floor with slack:
+    // three inspectors register a single tool, so a slack of a few would not notice one of them going missing.
+    // Change it together with the README counts and NetworkConfigTests.
+    private const int OfferedTools = 87;
 
     // Exception-style text that must never reach the model in an `error` value. Plain
     // validation and dependency messages ("x is required", "Service provider not available",
@@ -50,7 +52,7 @@ public class RegistrySmokeTests
             registry.DiscoverTools(typeof(DebugAgentExtensions).Assembly);
 
             var offered = registry.OfferedNames();
-            Assert.True(offered.Count >= MinOfferedTools, $"only {offered.Count} tools are offered");
+            Assert.Equal(OfferedTools, offered.Count);
             Assert.Equal(registry.Names().Count, offered.Count + 3); // the three mutating tools stay gated
 
             // The test assembly's own tools never leak into the production registry.
