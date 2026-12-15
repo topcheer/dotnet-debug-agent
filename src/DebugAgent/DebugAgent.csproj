@@ -9,7 +9,7 @@
     <Version>0.14.1</Version>
     <Authors>ggcode</Authors>
     <Company>ggcode</Company>
-    <Description>AI-powered runtime debugging agent for ASP.NET Core. 34 diagnostic tools across 10 inspectors. Supports .NET 8, 9, and 10.</Description>
+    <Description>AI-powered runtime debugging agent for ASP.NET Core: 96 diagnostic tools across 33 inspectors offered read-only to the model (99 registered; 3 mutating tools hidden by default). Supports .NET 8, 9, and 10.</Description>
     <PackageTags>debug;debugging;ai;llm;aspnetcore;diagnostics;efcore;inspector;runtime;observability</PackageTags>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageProjectUrl>https://github.com/topcheer/dotnet-debug-agent</PackageProjectUrl>
