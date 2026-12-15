@@ -12,7 +12,9 @@
     <TestHostVersion Condition="'$(TestHostVersion)' == ''">8.0.34</TestHostVersion>
 
     <TargetFramework>$(TestFramework)</TargetFramework>
-    <RollForward>LatestMajor</RollForward>
+    <!-- LatestMajor lets the same tests run on a machine whose only runtime is newer; CI passes
+         -p:RollForward=Disable in the job that must run on the .NET 8 runtime itself. -->
+    <RollForward Condition="'$(RollForward)' == ''">LatestMajor</RollForward>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <IsPackable>false</IsPackable>

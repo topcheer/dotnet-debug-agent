@@ -1,5 +1,11 @@
 # ─────────────────────────────────────────────────────────────────
 # CI — build and test on every push/PR
+#
+# Two runtime jobs run the same net8.0 test host: one on the .NET 8 runtime (the oldest the README
+# supports, pinned with -p:RollForward=Disable so the host cannot roll forward to a newer runtime) and
+# one on the newest runtime the SDK brings (LatestMajor, the default of the test project). The demo is
+# built too, because a clean checkout that cannot build the demo is a defect the tests alone miss
+# (0.14.0's CS1705 was exactly that).
 # ─────────────────────────────────────────────────────────────────
 name: CI
 
@@ -12,6 +18,17 @@ on:
 jobs:
   ci:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: runtime-8
+            test-roll-forward: Disable
+            expect-runtime-major: 8
+          - name: runtime-latest
+            test-roll-forward: LatestMajor
+            expect-runtime-major: 10
+    name: ci (${{ matrix.name }})
     steps:
       - uses: actions/checkout@v4
 
@@ -28,10 +45,13 @@ jobs:
         with:
           node-version: '20'
 
-      - name: Build
+      - name: Show runtimes
+        run: dotnet --info
+
+      - name: Build library
         run: dotnet build src/DebugAgent/DebugAgent.csproj --configuration Release
 
-      - name: Verify build
+      - name: Verify library build
         run: |
           for tfm in net8.0 net9.0 net10.0; do
             if [ ! -f "src/DebugAgent/bin/Release/${tfm}/DebugAgent.dll" ]; then
@@ -41,8 +61,15 @@ jobs:
             echo "OK: DebugAgent.dll built for ${tfm}"
           done
 
-      - name: Test
-        run: dotnet test tests/DebugAgent.Tests/DebugAgent.Tests.csproj --configuration Release
+      - name: Build demo (a clean checkout must build)
+        run: |
+          dotnet build demo/DemoApi.csproj --configuration Release
+          test -f demo/bin/Release/net8.0/DemoApi.dll && echo "OK: DemoApi.dll built"
+
+      - name: Test (on the ${{ matrix.name }} runtime)
+        run: dotnet test tests/DebugAgent.Tests/DebugAgent.Tests.csproj --configuration Release -p:RollForward=${{ matrix.test-roll-forward }}
+        env:
+          DEBUG_AGENT_EXPECT_RUNTIME_MAJOR: ${{ matrix.expect-runtime-major }}
 
       - name: Page behavior tests
         run: sh page-tests/run.sh
