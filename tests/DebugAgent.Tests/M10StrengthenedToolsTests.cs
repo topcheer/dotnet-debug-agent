@@ -19,7 +19,7 @@ public class M10StrengthenedToolsTests
         var result = ContractTool.Call("get_system_info");
 
         ContractTool.AssertKeys(result, "hostname", "os", "arch", "cpu_count", "cpu_model", "total_memory_gb", "free_memory_gb",
-            "load_average", "system_uptime", "process_uptime_seconds", "dotnet");
+            "load_average", "system_uptime", "process_uptime_seconds", "message", "dotnet");
         Assert.False(string.IsNullOrEmpty(result.GetProperty("hostname").GetString()));
         Assert.Equal(Environment.ProcessorCount, result.GetProperty("cpu_count").GetInt32());
         Assert.True(result.GetProperty("process_uptime_seconds").GetInt64() >= 0);

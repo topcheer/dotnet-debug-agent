@@ -211,7 +211,7 @@ Host, operating system, CPU, memory and load average in one answer — the figur
 
 | Tool | Description |
 |------|-------------|
-| `get_system_info` | `hostname`, `os`, `arch`, `cpu_count`, `cpu_model`, `total_memory_gb`, `free_memory_gb` (null on macOS: the BCL exposes no free-memory figure), `load_average` (1/5/15 minutes; null on Windows), `system_uptime`, `process_uptime_seconds`; `dotnet.note` lists every figure that is null and why. Process, runtime and disk details stay in `get_process_info`, `get_runtime_info`, `get_disk_usage` |
+| `get_system_info` | `hostname`, `os`, `arch`, `cpu_count`, `cpu_model`, `total_memory_gb`, `free_memory_gb` (null on macOS: the BCL exposes no free-memory figure), `load_average` (1/5/15 minutes; null on Windows), `system_uptime`, `process_uptime_seconds`; `message` (and `dotnet.note`) names every figure that is null and why, null when all are present. Process, runtime and disk details stay in `get_process_info`, `get_runtime_info`, `get_disk_usage` |
 
 ### Threads (ThreadSummaryInspector)
 

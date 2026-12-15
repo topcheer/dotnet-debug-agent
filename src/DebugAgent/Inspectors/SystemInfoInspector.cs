@@ -98,6 +98,7 @@ public static class SystemInfoInspector
             ["load_average"] = load,
             ["system_uptime"] = systemUptime,
             ["process_uptime_seconds"] = processUptime >= 0 ? processUptime : null,
+            ["message"] = notes.Count == 0 ? null : string.Join(" ", notes),
             ["dotnet"] = new Dictionary<string, object?>
             {
                 ["runtime_version"] = Environment.Version.ToString(),
